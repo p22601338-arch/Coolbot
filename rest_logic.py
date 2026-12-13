@@ -1,0 +1,507 @@
+"""Standalone rests (temporary leave) logic extracted from NyaBot."""
+
+from __future__ import annotations
+
+import copy
+import html
+import re
+import time
+from datetime import datetime
+
+import config
+from core import database as db_core
+
+MONTHS = {
+    "января": 1, "январь": 1,
+    "февраля": 2, "февраль": 2,
+    "марта": 3, "март": 3,
+    "апреля": 4, "апрель": 4,
+    "мая": 5, "май": 5,
+    "июня": 6, "июнь": 6,
+    "июля": 7, "июль": 7,
+    "августа": 8, "август": 8,
+    "сентября": 9, "сентябрь": 9,
+    "октября": 10, "октябрь": 10,
+    "ноября": 11, "ноябрь": 11,
+    "декабря": 12, "декабрь": 12,
+}
+
+DURATION_PATTERN = (
+    r"(?:\b(?:до\s+)?\d+\s*(?:дней|дня|день|д|часов|часа|час|ч|минут|мин|м)\b|"
+    r"\b(?:до\s+)?\d{1,2}[\.\/]\d{1,2}(?:[\.\/]\d{2,4})?|"
+    r"\b(?:до\s+)?\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|"
+    r"январь|февраль|март|апрель|май|июнь|июль|август|сентябрь|октябрь|ноябрь|декабрь)|"
+    r"на\s+неопредел[её]нный\s+срок|неопредел[её]нный\s+срок|бессрочно|без\s+срока|навсегда)"
+)
+
+INDEFINITE_MARKERS = (
+    "на неопределённый срок",
+    "на неопределенный срок",
+    "неопределённый срок",
+    "неопределенный срок",
+    "бессрочно",
+    "без срока",
+    "навсегда",
+)
+
+db: dict = {}
+
+
+def default_data_factory() -> dict:
+    return {
+        "rests": {},
+        "history": {},
+        "settings": {},
+        "users": {},
+        "bot_active": True,
+    }
+
+
+def normalize_loaded_data(data) -> dict:
+    base = default_data_factory()
+    if not isinstance(data, dict):
+        return base
+    for key in ("rests", "history", "settings", "users"):
+        val = data.get(key)
+        base[key] = val if isinstance(val, dict) else {}
+    base["bot_active"] = bool(data.get("bot_active", True))
+    if isinstance(data.get("_meta"), dict):
+        base["_meta"] = data["_meta"]
+    return base
+
+
+def init_db() -> dict:
+    global db
+    with db_core.db_lock:
+        db = db_core.load_data(default_data_factory, normalize_loaded_data)
+    return db
+
+
+def mark_dirty() -> None:
+    db_core.mark_dirty()
+
+
+def save_db_now(force: bool = False) -> bool:
+    with db_core.DB_SAVE_LOCK:
+        with db_core.db_lock:
+            if not force and not db_core.db_dirty:
+                return True
+            snapshot = copy.deepcopy(db)
+            snapshot_version = db_core.db_version
+
+        def _clear_if_version(ver):
+            with db_core.db_lock:
+                if db_core.db_version == ver:
+                    db_core.db_dirty = False
+
+        return db_core.save_snapshot(
+            snapshot=snapshot,
+            snapshot_version=snapshot_version,
+            db_version_getter=lambda: db_core.db_version,
+            db_dirty_setter=lambda v: setattr(db_core, "db_dirty", v),
+            db_dirty_clear_if_version=_clear_if_version,
+        )
+
+
+def clean_tag(user_str: str | None) -> str:
+    if not user_str:
+        return "Пользователь"
+    return str(user_str).strip().lstrip("@") or "Пользователь"
+
+
+def make_link(user_name: str, user_id: int | None = None, ping: bool = True) -> str:
+    name = clean_tag(user_name)
+    if ping and user_id:
+        return f'<a href="tg://user?id={int(user_id)}">{html.escape(name)}</a>'
+    return f"<b>{html.escape(name)}</b>"
+
+
+def track_user(user) -> None:
+    """Remember user_id, username, and display_name for @username lookups."""
+    if not user or not getattr(user, "id", None):
+        return
+    uid = int(user.id)
+    first = getattr(user, "first_name", "") or ""
+    last = getattr(user, "last_name", "") or ""
+    username = getattr(user, "username", None)
+    display_name = f"{first} {last}".strip() or username or f"ID:{uid}"
+
+    with db_core.db_lock:
+        users = db.setdefault("users", {})
+        key = str(uid)
+        existing = users.get(key)
+        if (
+            isinstance(existing, dict)
+            and existing.get("display_name") == display_name
+            and existing.get("username") == username
+        ):
+            return
+        users[key] = {
+            "user_id": uid,
+            "username": username,
+            "display_name": display_name,
+        }
+        mark_dirty()
+
+
+def resolve_user_from_string(query: str) -> tuple[int | None, str]:
+    clean_q = (query or "").replace("@", "").strip().lower()
+    if not clean_q:
+        return None, ""
+
+    with db_core.db_lock:
+        user_items = list(db.get("users", {}).items())
+
+    for _key, value in user_items:
+        if not isinstance(value, dict):
+            continue
+        username = value.get("username")
+        if isinstance(username, str) and username.lower() == clean_q and value.get("user_id"):
+            return int(value["user_id"]), value.get("display_name") or query.replace("@", "").strip()
+
+    for _key, value in user_items:
+        if not isinstance(value, dict):
+            continue
+        uid = value.get("user_id")
+        if uid and str(uid) == clean_q:
+            return int(uid), value.get("display_name") or f"ID:{uid}"
+
+    display_matches = []
+    for _key, value in user_items:
+        if not isinstance(value, dict):
+            continue
+        display_name = str(value.get("display_name", "") or "").lower()
+        if display_name == clean_q or clean_tag(display_name).lower() == clean_q:
+            display_matches.append((value.get("user_id"), value.get("display_name")))
+
+    if len(display_matches) == 1:
+        uid, dname = display_matches[0]
+        return (int(uid) if uid else None), (dname or query.replace("@", "").strip())
+
+    return None, query.replace("@", "").strip()
+
+
+def get_chat_settings(chat_id: int | str) -> dict:
+    str_chat = str(chat_id)
+    with db_core.db_lock:
+        settings = db.setdefault("settings", {})
+        sett = settings.get(str_chat)
+        if not isinstance(sett, dict):
+            sett = {"max_days": None, "remind_minutes": 60}
+            settings[str_chat] = sett
+            mark_dirty()
+        sett.setdefault("max_days", None)
+        sett.setdefault("remind_minutes", 60)
+        return sett
+
+
+def check_user_rest(chat_rests: dict, user_id=None, user_name=None):
+    if not chat_rests:
+        return False, None, None
+
+    u_id_str = str(user_id) if user_id else None
+    u_name_clean = user_name.strip().lower() if user_name else None
+
+    for r_key, r_info in list(chat_rests.items()):
+        rec_uid = str(r_info.get("user_id", "")) if r_info.get("user_id") else None
+        rec_name = r_info.get("user_name", r_key).strip().lower()
+
+        if u_id_str and (rec_uid == u_id_str or r_key == u_id_str):
+            return True, r_info, r_key
+
+        if u_name_clean:
+            if rec_name == u_name_clean or r_key.lower() == u_name_clean:
+                return True, r_info, r_key
+            if clean_tag(rec_name).lower() == clean_tag(u_name_clean).lower():
+                return True, r_info, r_key
+
+    return False, None, None
+
+
+def _split_duration_and_reason(text_body: str) -> tuple[str, str]:
+    if "|" in text_body:
+        parts = [p.strip() for p in text_body.split("|") if p.strip()]
+        duration = parts[0] if parts else "3 дня"
+        reason = " | ".join(parts[1:]) if len(parts) > 1 else "Не указана"
+        return duration, reason
+
+    d_match = re.search(DURATION_PATTERN, text_body, re.IGNORECASE)
+    if d_match:
+        duration = d_match.group(0)
+        reason = text_body.replace(duration, "", 1).strip() or "Не указана"
+        return duration, reason
+
+    return "3 дня", text_body or "Не указана"
+
+
+def parse_rest_command(message):
+    text = message.text.strip() if getattr(message, "text", None) else ""
+    body = re.sub(r"^\+рест\s*", "", text, flags=re.IGNORECASE).strip()
+
+    if getattr(message, "reply_to_message", None) and message.reply_to_message.from_user:
+        u = message.reply_to_message.from_user
+        track_user(u)
+        target_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or (u.username or "Пользователь")
+        duration, reason = _split_duration_and_reason(body)
+        return target_name, u.id, duration, reason
+
+    m_tg = re.search(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", body)
+    if m_tg:
+        target_id = int(m_tg.group(1))
+        _, target_name = resolve_user_from_string(str(target_id))
+        clean_body = body.replace(m_tg.group(0), "", 1).strip()
+        duration, reason = _split_duration_and_reason(clean_body)
+        return target_name or f"ID:{target_id}", target_id, duration, reason
+
+    m_tag = re.search(r"@([a-zA-Z0-9_]{3,32})", body)
+    if m_tag:
+        raw_tag = m_tag.group(1)
+        uid, uname = resolve_user_from_string(raw_tag)
+        target_name = uname or raw_tag
+        clean_body = body.replace(m_tag.group(0), "", 1).strip()
+        duration, reason = _split_duration_and_reason(clean_body)
+        return target_name, uid, duration, reason
+
+    if "|" in body:
+        parts = [p.strip() for p in body.split("|") if p.strip()]
+        if len(parts) >= 3:
+            if re.search(DURATION_PATTERN, parts[0], re.IGNORECASE):
+                target_raw, duration, reason = parts[-1], parts[0], " | ".join(parts[1:-1])
+            else:
+                target_raw, duration, reason = parts[0], parts[1], " | ".join(parts[2:])
+            uid, uname = resolve_user_from_string(target_raw)
+            return uname or target_raw, uid, duration, reason
+        if len(parts) == 2:
+            d0 = re.search(DURATION_PATTERN, parts[0], re.IGNORECASE)
+            if d0:
+                duration = d0.group(0)
+                target_raw = parts[0].replace(duration, "", 1).strip()
+                reason = parts[1]
+                if not target_raw:
+                    target_raw = parts[1]
+                    reason = "Не указана"
+                uid, uname = resolve_user_from_string(target_raw)
+                return uname or target_raw, uid, duration, reason
+            target_raw = parts[0]
+            d1 = re.search(DURATION_PATTERN, parts[1], re.IGNORECASE)
+            if d1:
+                duration = d1.group(0)
+                reason = parts[1].replace(duration, "", 1).strip() or "Не указана"
+            else:
+                duration = "3 дня"
+                reason = parts[1] or "Не указана"
+            uid, uname = resolve_user_from_string(target_raw)
+            return uname or target_raw, uid, duration, reason
+
+    d_match = re.search(DURATION_PATTERN, body, re.IGNORECASE)
+    if d_match:
+        duration = d_match.group(0)
+        target_raw = body.replace(duration, "", 1).strip()
+        uid, uname = resolve_user_from_string(target_raw)
+        return uname or target_raw, uid, duration, "Не указана"
+
+    uid, uname = resolve_user_from_string(body)
+    return uname or body, uid, "3 дня", "Не указана"
+
+
+def parse_duration_to_seconds(duration_str: str, chat_id=None):
+    duration_str = (duration_str or "").lower().strip()
+    duration_str = re.sub(r"^до\s+", "", duration_str)
+
+    if any(marker in duration_str for marker in INDEFINITE_MARKERS):
+        return None
+
+    match_rel = re.search(r"(\d+)\s*(дней|дня|день|д|часов|часа|час|ч|минут|мин|м)\b", duration_str)
+    if match_rel:
+        val = int(match_rel.group(1))
+        unit = match_rel.group(2)
+        if unit in ("д", "день", "дня", "дней"):
+            sec = val * 86400
+        elif unit in ("ч", "час", "часа", "часов"):
+            sec = val * 3600
+        elif unit in ("м", "мин", "минут"):
+            sec = val * 60
+        else:
+            sec = 0
+
+        if chat_id is not None:
+            max_days = get_chat_settings(chat_id).get("max_days")
+            if max_days is not None:
+                max_sec = int(max_days) * 86400
+                if sec > max_sec:
+                    return max_sec
+        return sec
+
+    match_date = re.search(r"(\d{1,2})[\.\/](\d{1,2})(?:[\.\/](\d{2,4}))?", duration_str)
+    if match_date:
+        day = int(match_date.group(1))
+        month = int(match_date.group(2))
+        year = int(match_date.group(3)) if match_date.group(3) else config.now_msk().year
+        if year < 100:
+            year += 2000
+        try:
+            target_dt = datetime(year, month, day, 23, 59, 59, tzinfo=config.MSK_TZ)
+            now = config.now_msk()
+            if target_dt < now and not match_date.group(3):
+                target_dt = datetime(year + 1, month, day, 23, 59, 59, tzinfo=config.MSK_TZ)
+            diff = (target_dt - now).total_seconds()
+            if diff <= 0 and match_date.group(3):
+                return -1
+            return max(diff, 0)
+        except ValueError:
+            pass
+
+    match_words = re.search(r"(\d{1,2})\s+([а-яё]+)", duration_str)
+    if match_words:
+        day = int(match_words.group(1))
+        month_str = match_words.group(2)
+        if month_str in MONTHS:
+            month = MONTHS[month_str]
+            year = config.now_msk().year
+            try:
+                target_dt = datetime(year, month, day, 23, 59, 59, tzinfo=config.MSK_TZ)
+                now = config.now_msk()
+                if target_dt < now:
+                    target_dt = datetime(year + 1, month, day, 23, 59, 59, tzinfo=config.MSK_TZ)
+                diff = (target_dt - now).total_seconds()
+                return max(diff, 0)
+            except ValueError:
+                pass
+
+    return 259200  # 3 дня по умолчанию
+
+
+def add_to_history(chat_str: str, user: str, duration_text: str, reason: str, user_id=None, action_type="Выдан рест"):
+    with db_core.db_lock:
+        history = db.setdefault("history", {})
+        chat_hist = history.setdefault(chat_str, {})
+        clean_user = clean_tag(user)
+        entries = chat_hist.setdefault(clean_user, [])
+        entries.append({
+            "date": config.now_msk().strftime("%Y-%m-%d %H:%M"),
+            "action": action_type,
+            "duration": duration_text,
+            "reason": reason,
+            "user_id": user_id,
+        })
+        mark_dirty()
+
+
+def apply_rest(chat_id, user_name: str, duration_text: str, reason: str = "Не указана", target_user_id=None):
+    str_chat = str(chat_id)
+    clean_user = clean_tag(user_name)
+    seconds = parse_duration_to_seconds(duration_text, chat_id)
+    if seconds == -1:
+        return False, None
+
+    is_indefinite = any(marker in duration_text.lower() for marker in INDEFINITE_MARKERS)
+    end_time = (time.time() + seconds) if seconds is not None else None
+    display_duration = "на неопределённый срок" if is_indefinite else duration_text
+    rest_key = str(target_user_id) if target_user_id else clean_user
+
+    with db_core.db_lock:
+        rests = db.setdefault("rests", {})
+        chat_rests = rests.setdefault(str_chat, {})
+        chat_rests[rest_key] = {
+            "duration": display_duration,
+            "reason": reason,
+            "end_time": end_time,
+            "user_id": target_user_id,
+            "user_name": clean_user,
+        }
+        add_to_history(str_chat, clean_user, display_duration, reason, target_user_id, "Выдан рест")
+        mark_dirty()
+
+    return True, display_duration
+
+
+def remove_rest(chat_id, user_id=None, user_name=None, reason="Досрочно администратором", action_type="Снят рест (вручную)"):
+    str_chat = str(chat_id)
+    with db_core.db_lock:
+        chat_rests = db.get("rests", {}).get(str_chat, {})
+        in_rest, rest_info, found_key = check_user_rest(chat_rests, user_id=user_id, user_name=user_name)
+        if not in_rest or not found_key:
+            return False, None, None
+        display_name = rest_info.get("user_name", user_name or found_key)
+        resolved_uid = user_id or rest_info.get("user_id")
+        del chat_rests[found_key]
+        add_to_history(str_chat, display_name, "Снят", reason, resolved_uid, action_type)
+        mark_dirty()
+    return True, display_name, resolved_uid
+
+
+def rest_manager_worker(bot, stop_event, log_fn=None):
+    notified_reminders = set()
+    while not stop_event.is_set():
+        stop_event.wait(10.0)
+        if stop_event.is_set():
+            break
+        if not db.get("bot_active", True):
+            continue
+
+        expired_notifications = []
+        reminder_notifications = []
+
+        try:
+            now_ts = time.time()
+            with db_core.db_lock:
+                rests_map = db.get("rests", {})
+                for str_chat_id, rests_dict in list(rests_map.items()):
+                    chat_id = int(str_chat_id)
+                    sett = get_chat_settings(chat_id)
+                    remind_sec = int(sett.get("remind_minutes", 60) or 0) * 60
+
+                    for r_key, info in list(rests_dict.items()):
+                        end_time = info.get("end_time")
+                        if not end_time:
+                            continue
+
+                        remaining = end_time - now_ts
+                        target_user_id = info.get("user_id")
+                        u_name = info.get("user_name", r_key)
+                        remind_id = f"{str_chat_id}_{r_key}_{int(end_time)}"
+
+                        if remaining <= 0:
+                            del rests_dict[r_key]
+                            add_to_history(
+                                str_chat_id,
+                                u_name,
+                                "Истек",
+                                "Снятие по таймеру",
+                                target_user_id,
+                                "Снят рест (авто)",
+                            )
+                            mark_dirty()
+                            expired_notifications.append((chat_id, u_name, target_user_id))
+                            continue
+
+                        if remind_sec > 0 and 0 < remaining <= remind_sec and remind_id not in notified_reminders:
+                            notified_reminders.add(remind_id)
+                            mins = max(1, int(remind_sec / 60))
+                            reminder_notifications.append((chat_id, u_name, target_user_id, mins))
+        except Exception as exc:
+            print(f"[REST WORKER ERROR] {exc}")
+
+        for chat_id, u_name, target_user_id in expired_notifications:
+            u_link = make_link(u_name, target_user_id, ping=True)
+            if log_fn:
+                log_fn("РЕСТ СНЯТ (АВТО)", f"Чат: <code>{chat_id}</code>\nПользователь: {u_link}")
+            try:
+                bot.send_message(
+                    chat_id,
+                    f"⏰ <b>Время реста для {u_link} истекло!</b> Рест автоматически снят. 😺",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        for chat_id, u_name, target_user_id, mins in reminder_notifications:
+            u_link = make_link(u_name, target_user_id, ping=True)
+            try:
+                bot.send_message(
+                    chat_id,
+                    f"🔔 <b>Напоминание:</b> Рест у {u_link} закончится через {mins} мин! 😺",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
