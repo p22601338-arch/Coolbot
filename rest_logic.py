@@ -1,4 +1,4 @@
-"""Standalone rests (temporary leave) logic extracted from NyaBot."""
+"""Standalone rests (temporary leave) logic for RestBot."""
 
 from __future__ import annotations
 
@@ -187,11 +187,12 @@ def get_chat_settings(chat_id: int | str) -> dict:
         settings = db.setdefault("settings", {})
         sett = settings.get(str_chat)
         if not isinstance(sett, dict):
-            sett = {"max_days": None, "remind_minutes": 60}
+            sett = {"max_days": None, "remind_minutes": 60, "mention_notify": True}
             settings[str_chat] = sett
             mark_dirty()
         sett.setdefault("max_days", None)
         sett.setdefault("remind_minutes", 60)
+        sett.setdefault("mention_notify", True)
         return sett
 
 
@@ -218,40 +219,77 @@ def check_user_rest(chat_rests: dict, user_id=None, user_name=None):
     return False, None, None
 
 
-def _split_duration_and_reason(text_body: str) -> tuple[str, str]:
+def format_remaining(end_time: float | None, now_ts: float | None = None) -> str:
+    """Format remaining rest duration and end date in MSK."""
+    if end_time is None:
+        return "♾ бессрочно"
+    now_ts = time.time() if now_ts is None else now_ts
+    remaining = max(0, int(end_time - now_ts))
+    end_dt = datetime.fromtimestamp(end_time, tz=config.MSK_TZ).strftime("%d.%m %H:%M")
+
+    days, rem = divmod(remaining, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = max(1, rem // 60) if (days == 0 and hours == 0 and remaining > 0) else (rem // 60)
+
+    parts = []
+    if days:
+        parts.append(f"{days} д.")
+    if hours:
+        parts.append(f"{hours} ч.")
+    if not days and minutes:
+        parts.append(f"{minutes} мин.")
+    if not parts:
+        parts.append("меньше минуты")
+    return f"осталось {' '.join(parts)} (до {end_dt})"
+
+
+def days_label(days: int) -> str:
+    if days % 10 == 1 and days % 100 != 11:
+        return f"{days} день"
+    if days % 10 in (2, 3, 4) and days % 100 not in (12, 13, 14):
+        return f"{days} дня"
+    return f"{days} дней"
+
+
+def _split_duration_and_reason(text_body: str) -> tuple[str | None, str, bool]:
     if "|" in text_body:
         parts = [p.strip() for p in text_body.split("|") if p.strip()]
-        duration = parts[0] if parts else "3 дня"
-        reason = " | ".join(parts[1:]) if len(parts) > 1 else "Не указана"
-        return duration, reason
+        first = parts[0] if parts else ""
+        d_match = re.search(DURATION_PATTERN, first, re.IGNORECASE)
+        if d_match:
+            reason = " | ".join(parts[1:]) if len(parts) > 1 else "Не указана"
+            return first, reason, True
+        reason = " | ".join(parts) if parts else "Не указана"
+        return None, reason, False
 
     d_match = re.search(DURATION_PATTERN, text_body, re.IGNORECASE)
     if d_match:
         duration = d_match.group(0)
         reason = text_body.replace(duration, "", 1).strip() or "Не указана"
-        return duration, reason
+        return duration, reason, True
 
-    return "3 дня", text_body or "Не указана"
+    return None, text_body or "Не указана", False
 
 
-def parse_rest_command(message):
+def parse_rest_command(message, prefix_pattern: str = r"^\+рест\s*"):
+    """Parse rest command and return (target_name, target_id, duration_or_none, reason, has_explicit_duration)."""
     text = message.text.strip() if getattr(message, "text", None) else ""
-    body = re.sub(r"^\+рест\s*", "", text, flags=re.IGNORECASE).strip()
+    body = re.sub(prefix_pattern, "", text, flags=re.IGNORECASE).strip()
 
     if getattr(message, "reply_to_message", None) and message.reply_to_message.from_user:
         u = message.reply_to_message.from_user
         track_user(u)
         target_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or (u.username or "Пользователь")
-        duration, reason = _split_duration_and_reason(body)
-        return target_name, u.id, duration, reason
+        duration, reason, has_dur = _split_duration_and_reason(body)
+        return target_name, u.id, duration, reason, has_dur
 
     m_tg = re.search(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", body)
     if m_tg:
         target_id = int(m_tg.group(1))
         _, target_name = resolve_user_from_string(str(target_id))
         clean_body = body.replace(m_tg.group(0), "", 1).strip()
-        duration, reason = _split_duration_and_reason(clean_body)
-        return target_name or f"ID:{target_id}", target_id, duration, reason
+        duration, reason, has_dur = _split_duration_and_reason(clean_body)
+        return target_name or f"ID:{target_id}", target_id, duration, reason, has_dur
 
     m_tag = re.search(r"@([a-zA-Z0-9_]{3,32})", body)
     if m_tag:
@@ -259,8 +297,8 @@ def parse_rest_command(message):
         uid, uname = resolve_user_from_string(raw_tag)
         target_name = uname or raw_tag
         clean_body = body.replace(m_tag.group(0), "", 1).strip()
-        duration, reason = _split_duration_and_reason(clean_body)
-        return target_name, uid, duration, reason
+        duration, reason, has_dur = _split_duration_and_reason(clean_body)
+        return target_name, uid, duration, reason, has_dur
 
     if "|" in body:
         parts = [p.strip() for p in body.split("|") if p.strip()]
@@ -270,7 +308,7 @@ def parse_rest_command(message):
             else:
                 target_raw, duration, reason = parts[0], parts[1], " | ".join(parts[2:])
             uid, uname = resolve_user_from_string(target_raw)
-            return uname or target_raw, uid, duration, reason
+            return uname or target_raw, uid, duration, reason, True
         if len(parts) == 2:
             d0 = re.search(DURATION_PATTERN, parts[0], re.IGNORECASE)
             if d0:
@@ -281,27 +319,39 @@ def parse_rest_command(message):
                     target_raw = parts[1]
                     reason = "Не указана"
                 uid, uname = resolve_user_from_string(target_raw)
-                return uname or target_raw, uid, duration, reason
+                return uname or target_raw, uid, duration, reason, True
             target_raw = parts[0]
             d1 = re.search(DURATION_PATTERN, parts[1], re.IGNORECASE)
             if d1:
                 duration = d1.group(0)
                 reason = parts[1].replace(duration, "", 1).strip() or "Не указана"
-            else:
-                duration = "3 дня"
-                reason = parts[1] or "Не указана"
+                uid, uname = resolve_user_from_string(target_raw)
+                return uname or target_raw, uid, duration, reason, True
             uid, uname = resolve_user_from_string(target_raw)
-            return uname or target_raw, uid, duration, reason
+            return uname or target_raw, uid, None, parts[1] or "Не указана", False
 
     d_match = re.search(DURATION_PATTERN, body, re.IGNORECASE)
     if d_match:
         duration = d_match.group(0)
         target_raw = body.replace(duration, "", 1).strip()
         uid, uname = resolve_user_from_string(target_raw)
-        return uname or target_raw, uid, duration, "Не указана"
+        return uname or target_raw, uid, duration, "Не указана", True
 
     uid, uname = resolve_user_from_string(body)
-    return uname or body, uid, "3 дня", "Не указана"
+    return uname or body, uid, None, "Не указана", False
+
+
+def parse_self_rest_request(message):
+    """Parse self-request like 'прошу рест 3 дня | учёба' -> (duration, reason)."""
+    text = message.text.strip() if getattr(message, "text", None) else ""
+    body = re.sub(
+        r"^(?:хочу\s+в\s+рест|прошу\s+рест|запрос\s+реста)\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    duration, reason, has_dur = _split_duration_and_reason(body)
+    return (duration if has_dur and duration else "3 дня"), reason
 
 
 def parse_duration_to_seconds(duration_str: str, chat_id=None):
@@ -413,6 +463,43 @@ def apply_rest(chat_id, user_name: str, duration_text: str, reason: str = "Не 
         mark_dirty()
 
     return True, display_duration
+
+
+def extend_rest(chat_id, add_days: int, user_id=None, user_name=None):
+    """Extend an active timed rest by add_days (respecting max_days)."""
+    str_chat = str(chat_id)
+    with db_core.db_lock:
+        chat_rests = db.get("rests", {}).get(str_chat, {})
+        in_rest, rest_info, found_key = check_user_rest(chat_rests, user_id=user_id, user_name=user_name)
+        if not in_rest or not found_key:
+            return False, None, "not_found"
+        if rest_info.get("end_time") is None:
+            return False, rest_info, "indefinite"
+
+        now_ts = time.time()
+        base_ts = max(now_ts, float(rest_info["end_time"]))
+        new_end = base_ts + add_days * 86400
+
+        max_days = get_chat_settings(chat_id).get("max_days")
+        if max_days is not None:
+            cap_end = now_ts + int(max_days) * 86400
+            if new_end > cap_end:
+                new_end = cap_end
+
+        rest_info["end_time"] = new_end
+        rest_info["duration"] = f"+{days_label(add_days)} (продлён)"
+        display_name = rest_info.get("user_name", user_name or found_key)
+        resolved_uid = user_id or rest_info.get("user_id")
+        add_to_history(
+            str_chat,
+            display_name,
+            f"+{days_label(add_days)}",
+            "Продление реста",
+            resolved_uid,
+            "Продлён рест",
+        )
+        mark_dirty()
+    return True, rest_info, "ok"
 
 
 def remove_rest(chat_id, user_id=None, user_name=None, reason="Досрочно администратором", action_type="Снят рест (вручную)"):
