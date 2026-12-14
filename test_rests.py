@@ -1,4 +1,4 @@
-"""Unit tests for standalone RestBot v4."""
+"""Unit tests for standalone RestBot v5 (including Premium Emoji styling)."""
 
 import sys
 import time
@@ -15,11 +15,22 @@ if "psycopg2" not in sys.modules:
     sys.modules["psycopg2.extras"] = _pg_extras
 
 import rest_logic
+import ui_style
 
 
 class RestLogicTests(unittest.TestCase):
     def setUp(self):
         rest_logic.db = rest_logic.default_data_factory()
+
+    def test_stylize_premium_emojis_and_html_safety(self):
+        sample = "🌴 <b>Рест</b>\n<blockquote>⏱ 3 дня</blockquote>\n<pre>🌴 inside pre</pre>"
+        styled = ui_style.stylize(sample)
+        self.assertIn('<tg-emoji emoji-id="5449372007432985754">🌴</tg-emoji>', styled)
+        self.assertIn('<tg-emoji emoji-id="5382194935057372936">⏱</tg-emoji>', styled)
+        # Must not inject <tg-emoji> inside <pre> blocks
+        self.assertIn("<pre>🌴 inside pre</pre>", styled)
+        # Idempotent if called twice
+        self.assertEqual(ui_style.stylize(styled), styled)
 
     def test_parse_duration_relative_and_indefinite(self):
         self.assertEqual(rest_logic.parse_duration_to_seconds("3 дня"), 3 * 86400)
@@ -85,6 +96,8 @@ class RestLogicTests(unittest.TestCase):
         digest = rest_logic.build_daily_digest_text(300, rest_logic.db["rests"]["300"])
         self.assertIsNotNone(digest)
         self.assertIn("Olga", digest)
+        self.assertIn("<blockquote>", digest)
+        self.assertIn("5402477260982731644", digest)
 
         fresh = rest_logic.reset_chat_settings(300)
         self.assertEqual(fresh["request_cooldown_days"], 0)

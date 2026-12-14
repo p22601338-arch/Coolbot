@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import config
 from core import database as db_core
+from ui_style import stylize
 
 MONTHS = {
     "января": 1, "январь": 1,
@@ -763,7 +764,7 @@ def build_daily_digest_text(chat_id, rests_dict: dict, now_ts: float | None = No
     today_date = datetime.fromtimestamp(now_ts, tz=chat_tz).date()
 
     ordered = sort_rests_items(rests_dict)
-    lines = [f"☀️ <b>УТРЕННЯЯ СВОДКА РЕСТОВ ({len(ordered)})</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    items = []
     for r_key, info in ordered:
         u_name = info.get("user_name", r_key)
         u_id = info.get("user_id")
@@ -774,12 +775,13 @@ def build_daily_digest_text(chat_id, rests_dict: dict, now_ts: float | None = No
             end_date = datetime.fromtimestamp(end_time, tz=chat_tz).date()
             if end_date == today_date:
                 badge = " 🔔 <i>заканчивается сегодня</i>"
-        lines.append(
+        items.append(
             f"• {make_link(u_name, u_id, ping=False)} — {html.escape(rem)}{badge}\n"
-            f"  <i>Причина: {html.escape(str(info.get('reason', 'Не указана')))}</i>"
+            f"  📝 <i>{html.escape(str(info.get('reason', 'Не указана')))}</i>"
         )
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    return "\n".join(lines)
+    body = "\n\n".join(items)
+    tag = "<blockquote expandable>" if len(ordered) > 5 else "<blockquote>"
+    return stylize(f"☀️ <b>Утренняя сводка рестов ({len(ordered)})</b>\n{tag}{body}</blockquote>")
 
 
 def rest_manager_worker(bot, stop_event, log_fn=None):
@@ -853,7 +855,7 @@ def rest_manager_worker(bot, stop_event, log_fn=None):
             try:
                 bot.send_message(
                     chat_id,
-                    f"⏰ <b>Время реста для {u_link} истекло!</b> Рест автоматически снят. 😺",
+                    stylize(f"⏰ <b>Время реста для {u_link} истекло!</b>\n<blockquote>Рест автоматически снят. 😺</blockquote>"),
                     parse_mode="HTML",
                 )
             except Exception:
@@ -864,7 +866,7 @@ def rest_manager_worker(bot, stop_event, log_fn=None):
             try:
                 bot.send_message(
                     chat_id,
-                    f"🔔 <b>Напоминание:</b> Рест у {u_link} закончится через {mins} мин! 😺",
+                    stylize(f"🔔 <b>Напоминание</b>\n<blockquote>Рест у {u_link} закончится через <b>{mins} мин.</b> 😺</blockquote>"),
                     parse_mode="HTML",
                 )
             except Exception:
