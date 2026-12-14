@@ -6,7 +6,7 @@ import copy
 import html
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import config
 from core import database as db_core
@@ -44,6 +44,32 @@ INDEFINITE_MARKERS = (
     "навсегда",
 )
 
+TZ_LABELS = {
+    0: "UTC+0",
+    1: "UTC+1",
+    2: "UTC+2 (Киев)",
+    3: "UTC+3 (МСК)",
+    4: "UTC+4",
+    5: "UTC+5",
+    6: "UTC+6",
+    7: "UTC+7",
+}
+
+DEFAULT_CHAT_SETTINGS = {
+    "max_days": None,
+    "remind_minutes": 60,
+    "tz_offset_hours": 3,
+    "digest_enabled": False,
+    "digest_hour": 9,
+    "last_digest_date": "",
+    "self_requests_enabled": True,
+    "request_cooldown_days": 0,
+    "allow_indefinite_requests": False,
+    "self_return_enabled": True,
+    "mention_notify": True,
+    "mention_autodelete_sec": 60,
+}
+
 db: dict = {}
 
 
@@ -53,6 +79,7 @@ def default_data_factory() -> dict:
         "history": {},
         "settings": {},
         "users": {},
+        "cooldowns": {},
         "bot_active": True,
     }
 
@@ -61,7 +88,7 @@ def normalize_loaded_data(data) -> dict:
     base = default_data_factory()
     if not isinstance(data, dict):
         return base
-    for key in ("rests", "history", "settings", "users"):
+    for key in ("rests", "history", "settings", "users", "cooldowns"):
         val = data.get(key)
         base[key] = val if isinstance(val, dict) else {}
     base["bot_active"] = bool(data.get("bot_active", True))
@@ -187,13 +214,33 @@ def get_chat_settings(chat_id: int | str) -> dict:
         settings = db.setdefault("settings", {})
         sett = settings.get(str_chat)
         if not isinstance(sett, dict):
-            sett = {"max_days": None, "remind_minutes": 60, "mention_notify": True}
+            sett = dict(DEFAULT_CHAT_SETTINGS)
             settings[str_chat] = sett
             mark_dirty()
-        sett.setdefault("max_days", None)
-        sett.setdefault("remind_minutes", 60)
-        sett.setdefault("mention_notify", True)
+        else:
+            changed = False
+            for k, v in DEFAULT_CHAT_SETTINGS.items():
+                if k not in sett:
+                    sett[k] = v
+                    changed = True
+            if changed:
+                mark_dirty()
         return sett
+
+
+def get_chat_tz(chat_id=None) -> timezone:
+    if chat_id is None:
+        return config.MSK_TZ
+    offset = int(get_chat_settings(chat_id).get("tz_offset_hours", 3) or 0)
+    return timezone(timedelta(hours=offset))
+
+
+def now_in_chat(chat_id=None) -> datetime:
+    return datetime.now(get_chat_tz(chat_id))
+
+
+def tz_label(offset_hours: int) -> str:
+    return TZ_LABELS.get(int(offset_hours), f"UTC{int(offset_hours):+d}")
 
 
 def check_user_rest(chat_rests: dict, user_id=None, user_name=None):
@@ -219,13 +266,13 @@ def check_user_rest(chat_rests: dict, user_id=None, user_name=None):
     return False, None, None
 
 
-def format_remaining(end_time: float | None, now_ts: float | None = None) -> str:
-    """Format remaining rest duration and end date in MSK."""
+def format_remaining(end_time: float | None, now_ts: float | None = None, chat_id=None) -> str:
+    """Format remaining rest duration and end date in chat timezone."""
     if end_time is None:
         return "♾ бессрочно"
     now_ts = time.time() if now_ts is None else now_ts
     remaining = max(0, int(end_time - now_ts))
-    end_dt = datetime.fromtimestamp(end_time, tz=config.MSK_TZ).strftime("%d.%m %H:%M")
+    end_dt = datetime.fromtimestamp(end_time, tz=get_chat_tz(chat_id)).strftime("%d.%m %H:%M")
 
     days, rem = divmod(remaining, 86400)
     hours, rem = divmod(rem, 3600)
@@ -241,6 +288,21 @@ def format_remaining(end_time: float | None, now_ts: float | None = None) -> str
     if not parts:
         parts.append("меньше минуты")
     return f"осталось {' '.join(parts)} (до {end_dt})"
+
+
+def format_duration_short(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = max(1, rem // 60) if (days == 0 and hours == 0 and sec > 0) else (rem // 60)
+    parts = []
+    if days:
+        parts.append(f"{days} д.")
+    if hours:
+        parts.append(f"{hours} ч.")
+    if not days and minutes:
+        parts.append(f"{minutes} мин.")
+    return " ".join(parts) or "меньше минуты"
 
 
 def days_label(days: int) -> str:
@@ -272,7 +334,7 @@ def _split_duration_and_reason(text_body: str) -> tuple[str | None, str, bool]:
 
 
 def parse_rest_command(message, prefix_pattern: str = r"^\+рест\s*"):
-    """Parse rest command and return (target_name, target_id, duration_or_none, reason, has_explicit_duration)."""
+    """Parse rest command -> (target_name, target_id, duration_or_none, reason, has_explicit_duration)."""
     text = message.text.strip() if getattr(message, "text", None) else ""
     body = re.sub(prefix_pattern, "", text, flags=re.IGNORECASE).strip()
 
@@ -342,7 +404,7 @@ def parse_rest_command(message, prefix_pattern: str = r"^\+рест\s*"):
 
 
 def parse_self_rest_request(message):
-    """Parse self-request like 'прошу рест 3 дня | учёба' -> (duration, reason)."""
+    """Parse self-request -> (duration_or_none, reason, has_explicit_duration)."""
     text = message.text.strip() if getattr(message, "text", None) else ""
     body = re.sub(
         r"^(?:хочу\s+в\s+рест|прошу\s+рест|запрос\s+реста)\s*",
@@ -350,8 +412,44 @@ def parse_self_rest_request(message):
         text,
         flags=re.IGNORECASE,
     ).strip()
-    duration, reason, has_dur = _split_duration_and_reason(body)
-    return (duration if has_dur and duration else "3 дня"), reason
+    return _split_duration_and_reason(body)
+
+
+def parse_reason_update_command(message):
+    """Parse 'рест причина @user новая причина' or reply 'рест причина новая причина'."""
+    text = message.text.strip() if getattr(message, "text", None) else ""
+    body = re.sub(r"^рест\s+причина\s*", "", text, flags=re.IGNORECASE).strip()
+
+    if getattr(message, "reply_to_message", None) and message.reply_to_message.from_user:
+        u = message.reply_to_message.from_user
+        track_user(u)
+        target_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or (u.username or "Пользователь")
+        return target_name, u.id, body
+
+    m_tg = re.search(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", body)
+    if m_tg:
+        target_id = int(m_tg.group(1))
+        _, target_name = resolve_user_from_string(str(target_id))
+        new_reason = body.replace(m_tg.group(0), "", 1).strip().lstrip("|").strip()
+        return target_name or f"ID:{target_id}", target_id, new_reason
+
+    m_tag = re.search(r"@([a-zA-Z0-9_]{3,32})", body)
+    if m_tag:
+        raw_tag = m_tag.group(1)
+        uid, uname = resolve_user_from_string(raw_tag)
+        new_reason = body.replace(m_tag.group(0), "", 1).strip().lstrip("|").strip()
+        return uname or raw_tag, uid, new_reason
+
+    if "|" in body:
+        parts = [p.strip() for p in body.split("|", 1)]
+        uid, uname = resolve_user_from_string(parts[0])
+        return uname or parts[0], uid, (parts[1] if len(parts) > 1 else "")
+
+    tokens = body.split(None, 1)
+    if len(tokens) == 2:
+        uid, uname = resolve_user_from_string(tokens[0])
+        return uname or tokens[0], uid, tokens[1].strip()
+    return None, None, ""
 
 
 def parse_duration_to_seconds(duration_str: str, chat_id=None):
@@ -382,18 +480,20 @@ def parse_duration_to_seconds(duration_str: str, chat_id=None):
                     return max_sec
         return sec
 
+    chat_tz = get_chat_tz(chat_id)
+    now = datetime.now(chat_tz)
+
     match_date = re.search(r"(\d{1,2})[\.\/](\d{1,2})(?:[\.\/](\d{2,4}))?", duration_str)
     if match_date:
         day = int(match_date.group(1))
         month = int(match_date.group(2))
-        year = int(match_date.group(3)) if match_date.group(3) else config.now_msk().year
+        year = int(match_date.group(3)) if match_date.group(3) else now.year
         if year < 100:
             year += 2000
         try:
-            target_dt = datetime(year, month, day, 23, 59, 59, tzinfo=config.MSK_TZ)
-            now = config.now_msk()
+            target_dt = datetime(year, month, day, 23, 59, 59, tzinfo=chat_tz)
             if target_dt < now and not match_date.group(3):
-                target_dt = datetime(year + 1, month, day, 23, 59, 59, tzinfo=config.MSK_TZ)
+                target_dt = datetime(year + 1, month, day, 23, 59, 59, tzinfo=chat_tz)
             diff = (target_dt - now).total_seconds()
             if diff <= 0 and match_date.group(3):
                 return -1
@@ -407,18 +507,42 @@ def parse_duration_to_seconds(duration_str: str, chat_id=None):
         month_str = match_words.group(2)
         if month_str in MONTHS:
             month = MONTHS[month_str]
-            year = config.now_msk().year
+            year = now.year
             try:
-                target_dt = datetime(year, month, day, 23, 59, 59, tzinfo=config.MSK_TZ)
-                now = config.now_msk()
+                target_dt = datetime(year, month, day, 23, 59, 59, tzinfo=chat_tz)
                 if target_dt < now:
-                    target_dt = datetime(year + 1, month, day, 23, 59, 59, tzinfo=config.MSK_TZ)
+                    target_dt = datetime(year + 1, month, day, 23, 59, 59, tzinfo=chat_tz)
                 diff = (target_dt - now).total_seconds()
                 return max(diff, 0)
             except ValueError:
                 pass
 
     return 259200  # 3 дня по умолчанию
+
+
+def check_request_cooldown(chat_id, user_id, now_ts: float | None = None) -> tuple[bool, float]:
+    """Return (allowed, remaining_seconds) based on chat request_cooldown_days."""
+    sett = get_chat_settings(chat_id)
+    cd_days = int(sett.get("request_cooldown_days", 0) or 0)
+    if cd_days <= 0 or not user_id:
+        return True, 0.0
+    now_ts = time.time() if now_ts is None else now_ts
+    with db_core.db_lock:
+        last_ts = db.get("cooldowns", {}).get(str(chat_id), {}).get(str(user_id), 0.0)
+    elapsed = now_ts - float(last_ts or 0.0)
+    required = cd_days * 86400
+    if elapsed < required:
+        return False, required - elapsed
+    return True, 0.0
+
+
+def record_rest_cooldown(chat_id, user_id, now_ts: float | None = None) -> None:
+    if not user_id:
+        return
+    now_ts = time.time() if now_ts is None else now_ts
+    with db_core.db_lock:
+        db.setdefault("cooldowns", {}).setdefault(str(chat_id), {})[str(user_id)] = now_ts
+        mark_dirty()
 
 
 def add_to_history(chat_str: str, user: str, duration_text: str, reason: str, user_id=None, action_type="Выдан рест"):
@@ -428,7 +552,7 @@ def add_to_history(chat_str: str, user: str, duration_text: str, reason: str, us
         clean_user = clean_tag(user)
         entries = chat_hist.setdefault(clean_user, [])
         entries.append({
-            "date": config.now_msk().strftime("%Y-%m-%d %H:%M"),
+            "date": now_in_chat(chat_str).strftime("%Y-%m-%d %H:%M"),
             "action": action_type,
             "duration": duration_text,
             "reason": reason,
@@ -460,9 +584,35 @@ def apply_rest(chat_id, user_name: str, duration_text: str, reason: str = "Не 
             "user_name": clean_user,
         }
         add_to_history(str_chat, clean_user, display_duration, reason, target_user_id, "Выдан рест")
+        if target_user_id:
+            db.setdefault("cooldowns", {}).setdefault(str_chat, {})[str(target_user_id)] = time.time()
         mark_dirty()
 
     return True, display_duration
+
+
+def update_rest_reason(chat_id, new_reason: str, user_id=None, user_name=None):
+    """Update reason of an active rest without resetting its end_time."""
+    str_chat = str(chat_id)
+    clean_reason = (new_reason or "").strip() or "Не указана"
+    with db_core.db_lock:
+        chat_rests = db.get("rests", {}).get(str_chat, {})
+        in_rest, rest_info, found_key = check_user_rest(chat_rests, user_id=user_id, user_name=user_name)
+        if not in_rest or not found_key:
+            return False, None, None
+        rest_info["reason"] = clean_reason
+        display_name = rest_info.get("user_name", user_name or found_key)
+        resolved_uid = user_id or rest_info.get("user_id")
+        add_to_history(
+            str_chat,
+            display_name,
+            rest_info.get("duration", "—"),
+            clean_reason,
+            resolved_uid,
+            "Изменена причина",
+        )
+        mark_dirty()
+    return True, display_name, resolved_uid
 
 
 def extend_rest(chat_id, add_days: int, user_id=None, user_name=None):
@@ -517,6 +667,32 @@ def remove_rest(chat_id, user_id=None, user_name=None, reason="Досрочно 
     return True, display_name, resolved_uid
 
 
+def build_daily_digest_text(chat_id, rests_dict: dict, now_ts: float | None = None) -> str | None:
+    if not rests_dict:
+        return None
+    now_ts = time.time() if now_ts is None else now_ts
+    chat_tz = get_chat_tz(chat_id)
+    today_date = datetime.fromtimestamp(now_ts, tz=chat_tz).date()
+
+    lines = ["☀️ <b>УТРЕННЯЯ СВОДКА РЕСТОВ</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    for r_key, info in rests_dict.items():
+        u_name = info.get("user_name", r_key)
+        u_id = info.get("user_id")
+        end_time = info.get("end_time")
+        rem = format_remaining(end_time, now_ts=now_ts, chat_id=chat_id)
+        badge = ""
+        if end_time is not None:
+            end_date = datetime.fromtimestamp(end_time, tz=chat_tz).date()
+            if end_date == today_date:
+                badge = " 🔔 <i>заканчивается сегодня</i>"
+        lines.append(
+            f"• {make_link(u_name, u_id, ping=False)} — {html.escape(rem)}{badge}\n"
+            f"  <i>Причина: {html.escape(str(info.get('reason', 'Не указана')))}</i>"
+        )
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    return "\n".join(lines)
+
+
 def rest_manager_worker(bot, stop_event, log_fn=None):
     notified_reminders = set()
     while not stop_event.is_set():
@@ -528,6 +704,7 @@ def rest_manager_worker(bot, stop_event, log_fn=None):
 
         expired_notifications = []
         reminder_notifications = []
+        digest_messages = []
 
         try:
             now_ts = time.time()
@@ -566,6 +743,18 @@ def rest_manager_worker(bot, stop_event, log_fn=None):
                             notified_reminders.add(remind_id)
                             mins = max(1, int(remind_sec / 60))
                             reminder_notifications.append((chat_id, u_name, target_user_id, mins))
+
+                    # Daily morning digest check
+                    if sett.get("digest_enabled", False) and rests_dict:
+                        chat_now = datetime.fromtimestamp(now_ts, tz=get_chat_tz(chat_id))
+                        today_str = chat_now.strftime("%Y-%m-%d")
+                        target_hour = int(sett.get("digest_hour", 9) or 9)
+                        if chat_now.hour == target_hour and sett.get("last_digest_date") != today_str:
+                            sett["last_digest_date"] = today_str
+                            mark_dirty()
+                            digest_text = build_daily_digest_text(chat_id, dict(rests_dict), now_ts=now_ts)
+                            if digest_text:
+                                digest_messages.append((chat_id, digest_text))
         except Exception as exc:
             print(f"[REST WORKER ERROR] {exc}")
 
@@ -589,6 +778,17 @@ def rest_manager_worker(bot, stop_event, log_fn=None):
                     chat_id,
                     f"🔔 <b>Напоминание:</b> Рест у {u_link} закончится через {mins} мин! 😺",
                     parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        for chat_id, digest_text in digest_messages:
+            try:
+                bot.send_message(
+                    chat_id,
+                    digest_text,
+                    parse_mode="HTML",
+                    disable_notification=True,
                 )
             except Exception:
                 pass

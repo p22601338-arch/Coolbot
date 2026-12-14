@@ -21,15 +21,18 @@ import rest_logic
 from rest_logic import (
     add_to_history,
     apply_rest,
+    check_request_cooldown,
     check_user_rest,
     clean_tag,
     days_label,
     extend_rest,
+    format_duration_short,
     format_remaining,
     get_chat_settings,
     init_db,
     make_link,
     mark_dirty,
+    parse_reason_update_command,
     parse_rest_command,
     parse_self_rest_request,
     remove_rest,
@@ -37,12 +40,15 @@ from rest_logic import (
     rest_manager_worker,
     save_db_now,
     track_user,
+    tz_label,
+    update_rest_reason,
 )
 
 LOG = logging.getLogger("restbot")
 
 _PENDING_LOCK = threading.Lock()
 _PENDING_REST_DRAFTS: dict[str, dict] = {}
+_PENDING_SELF_DRAFTS: dict[str, dict] = {}
 _PENDING_SELF_REQUESTS: dict[str, dict] = {}
 _MENTION_COOLDOWN: dict[tuple[str, str], float] = {}
 MENTION_COOLDOWN_SECONDS = 300.0
@@ -52,7 +58,7 @@ def _cleanup_pending(now_ts: float | None = None) -> None:
     now_ts = time.time() if now_ts is None else now_ts
     cutoff = now_ts - 3600.0
     with _PENDING_LOCK:
-        for store in (_PENDING_REST_DRAFTS, _PENDING_SELF_REQUESTS):
+        for store in (_PENDING_REST_DRAFTS, _PENDING_SELF_DRAFTS, _PENDING_SELF_REQUESTS):
             stale = [k for k, v in store.items() if v.get("created_at", 0) < cutoff]
             for k in stale:
                 store.pop(k, None)
@@ -111,6 +117,20 @@ def _autosave_worker(stop_event: threading.Event) -> None:
 def create_bot() -> telebot.TeleBot:
     bot = telebot.TeleBot(config.BOT_TOKEN, threaded=True, num_threads=4)
 
+    def _schedule_delete(chat_id: int, message_id: int, delay_sec: int) -> None:
+        if delay_sec <= 0:
+            return
+
+        def _do_delete():
+            try:
+                bot.delete_message(chat_id, message_id)
+            except Exception:
+                pass
+
+        timer = threading.Timer(float(delay_sec), _do_delete)
+        timer.daemon = True
+        timer.start()
+
     def log_event(event_type: str, text: str) -> None:
         if not config.LOG_CHANNEL_ID:
             return
@@ -134,38 +154,70 @@ def create_bot() -> telebot.TeleBot:
         except Exception:
             return False
 
-    def render_settings_markup(chat_id: int, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    def render_settings_markup(chat_id: int, user_id: int, page: int = 1) -> tuple[str, InlineKeyboardMarkup]:
         sett = get_chat_settings(chat_id)
         max_days = sett.get("max_days")
         remind_mins = int(sett.get("remind_minutes", 60) or 0)
-        mention_notify = bool(sett.get("mention_notify", True))
+        tz_off = int(sett.get("tz_offset_hours", 3) or 0)
+        digest_on = bool(sett.get("digest_enabled", False))
+        digest_h = int(sett.get("digest_hour", 9) or 9)
+        req_on = bool(sett.get("self_requests_enabled", True))
+        cd_days = int(sett.get("request_cooldown_days", 0) or 0)
+        inf_req_on = bool(sett.get("allow_indefinite_requests", False))
+        self_ret_on = bool(sett.get("self_return_enabled", True))
+        mention_on = bool(sett.get("mention_notify", True))
+        autodel_s = int(sett.get("mention_autodelete_sec", 60) or 0)
 
         max_text = f"{max_days} дн." if max_days is not None else "Без лимита"
         remind_text = f"{remind_mins} мин." if remind_mins > 0 else "Выкл"
-        mention_text = "Вкл" if mention_notify else "Выкл"
+        tz_text = tz_label(tz_off)
+        digest_text = f"{digest_h:02d}:00" if digest_on else "Выкл"
+        cd_text = f"{cd_days} дн." if cd_days > 0 else "Выкл"
+        autodel_text = f"{autodel_s} сек." if autodel_s > 0 else "Выкл"
 
-        text = (
-            "⚙️ <b>НАСТРОЙКИ РЕСТОВ ЧАТА</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"⏱ <b>Макс. срок:</b> {max_text}\n"
-            f"🔔 <b>Напоминание до конца:</b> {remind_text}\n"
-            f"💬 <b>Подсказка при теге/реплае:</b> {mention_text}"
-        )
         kb = InlineKeyboardMarkup(row_width=1)
-        kb.add(
-            InlineKeyboardButton(f"⏱ Лимит дней: {max_text}", callback_data=f"rest_cycle_max:{user_id}"),
-            InlineKeyboardButton(f"🔔 Напоминание: {remind_text}", callback_data=f"rest_cycle_remind:{user_id}"),
-            InlineKeyboardButton(f"💬 Подсказка при теге: {mention_text}", callback_data=f"rest_toggle_mention:{user_id}"),
-        )
+        if page == 1:
+            text = (
+                "⚙️ <b>НАСТРОЙКИ РЕСТОВ (1/2 — Сроки и время)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"⏱ <b>Макс. срок:</b> {max_text}\n"
+                f"🔔 <b>Напоминание до конца:</b> {remind_text}\n"
+                f"🌍 <b>Часовой пояс:</b> {tz_text}\n"
+                f"☀️ <b>Утренняя сводка:</b> {digest_text}"
+            )
+            kb.add(
+                InlineKeyboardButton(f"⏱ Лимит дней: {max_text}", callback_data=f"set_max:{user_id}"),
+                InlineKeyboardButton(f"🔔 Напоминание: {remind_text}", callback_data=f"set_remind:{user_id}"),
+                InlineKeyboardButton(f"🌍 Часовой пояс: {tz_text}", callback_data=f"set_tz:{user_id}"),
+                InlineKeyboardButton(f"☀️ Утренняя сводка: {digest_text}", callback_data=f"set_digest:{user_id}"),
+                InlineKeyboardButton("➡️ Функции и права (2/2)", callback_data=f"set_page2:{user_id}"),
+            )
+        else:
+            text = (
+                "⚙️ <b>НАСТРОЙКИ РЕСТОВ (2/2 — Функции и права)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"📩 <b>Заявки «хочу в рест»:</b> {'Вкл' if req_on else 'Выкл'}\n"
+                f"⏳ <b>Кулдаун заявок:</b> {cd_text}\n"
+                f"♾ <b>Бессрочный в заявках:</b> {'Вкл' if inf_req_on else 'Выкл'}\n"
+                f"🚶 <b>Кнопка «Я вернулся»:</b> {'Вкл' if self_ret_on else 'Выкл'}\n"
+                f"💬 <b>Подсказка при теге/реплае:</b> {'Вкл' if mention_on else 'Выкл'}\n"
+                f"🧹 <b>Автоудаление подсказок:</b> {autodel_text}"
+            )
+            kb.add(
+                InlineKeyboardButton(f"📩 Заявки участников: {'Вкл' if req_on else 'Выкл'}", callback_data=f"set_req:{user_id}"),
+                InlineKeyboardButton(f"⏳ Кулдаун заявок: {cd_text}", callback_data=f"set_cd:{user_id}"),
+                InlineKeyboardButton(f"♾ Бессрочный в заявках: {'Вкл' if inf_req_on else 'Выкл'}", callback_data=f"set_infreq:{user_id}"),
+                InlineKeyboardButton(f"🚶 Кнопка «Я вернулся»: {'Вкл' if self_ret_on else 'Выкл'}", callback_data=f"set_selfret:{user_id}"),
+                InlineKeyboardButton(f"💬 Подсказка при теге: {'Вкл' if mention_on else 'Выкл'}", callback_data=f"set_mention:{user_id}"),
+                InlineKeyboardButton(f"🧹 Автоудаление подсказок: {autodel_text}", callback_data=f"set_autodel:{user_id}"),
+                InlineKeyboardButton("⬅️ Сроки и время (1/2)", callback_data=f"set_page1:{user_id}"),
+            )
         return text, kb
 
     def render_draft_view(draft: dict, token: str) -> tuple[str, InlineKeyboardMarkup]:
         u_link = make_link(draft["target_name"], draft["target_id"], ping=False)
         reason_html = html.escape(str(draft["reason"]))
-        if draft["indefinite"]:
-            dur_label = "♾ Бессрочно"
-        else:
-            dur_label = f"📅 {days_label(draft['days'])}"
+        dur_label = "♾ Бессрочно" if draft["indefinite"] else f"📅 {days_label(draft['days'])}"
 
         header = "🌴 <b>ВЫДАЧА РЕСТА</b>"
         extra = ""
@@ -204,10 +256,59 @@ def create_bot() -> telebot.TeleBot:
         )
         return text, kb
 
-    def render_my_rest_view(chat_id: int, user_id: int, rest_info: dict) -> tuple[str, InlineKeyboardMarkup]:
+    def render_self_draft_view(draft: dict, token: str) -> tuple[str, InlineKeyboardMarkup]:
+        u_link = make_link(draft["user_name"], draft["user_id"], ping=False)
+        reason_html = html.escape(str(draft["reason"]))
+        dur_label = "♾ Бессрочно" if draft["indefinite"] else f"📅 {days_label(draft['days'])}"
+        allow_inf = bool(get_chat_settings(draft["chat_id"]).get("allow_indefinite_requests", False))
+
+        text = (
+            "📩 <b>ВЫБОР СРОКА ДЛЯ ЗАЯВКИ</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>Участник:</b> {u_link}\n"
+            f"📝 <b>Причина:</b> {reason_html}\n"
+            f"⏱ <b>Срок:</b> <b>{dur_label}</b>"
+        )
+        kb = InlineKeyboardMarkup()
+        kb.row(
+            InlineKeyboardButton("➖ 1 день", callback_data=f"srd_dec_{token}"),
+            InlineKeyboardButton(dur_label, callback_data=f"srd_noop_{token}"),
+            InlineKeyboardButton("➕ 1 день", callback_data=f"srd_inc_{token}"),
+        )
+        presets = [
+            InlineKeyboardButton("1 день", callback_data=f"srd_set1_{token}"),
+            InlineKeyboardButton("3 дня", callback_data=f"srd_set3_{token}"),
+            InlineKeyboardButton("7 дней", callback_data=f"srd_set7_{token}"),
+        ]
+        if allow_inf:
+            presets.append(InlineKeyboardButton("♾ Бессрочно", callback_data=f"srd_inf_{token}"))
+        kb.row(*presets)
+        kb.row(
+            InlineKeyboardButton("📩 Отправить админам", callback_data=f"srd_send_{token}"),
+            InlineKeyboardButton("❌ Отмена", callback_data=f"srd_cancel_{token}"),
+        )
+        return text, kb
+
+    def render_admin_approval_card(req: dict, token: str) -> tuple[str, InlineKeyboardMarkup]:
+        u_link = make_link(req["user_name"], req["user_id"], ping=False)
+        text = (
+            "📩 <b>ЗАЯВКА НА РЕСТ</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>Участник:</b> {u_link}\n"
+            f"⏱ <b>Срок:</b> {html.escape(str(req['duration']))}\n"
+            f"📝 <b>Причина:</b> {html.escape(str(req['reason']))}"
+        )
+        kb = InlineKeyboardMarkup()
+        kb.row(
+            InlineKeyboardButton("✅ Одобрить", callback_data=f"rreq_ok_{token}"),
+            InlineKeyboardButton("❌ Отклонить", callback_data=f"rreq_deny_{token}"),
+        )
+        return text, kb
+
+    def render_my_rest_view(chat_id: int, user_id: int, rest_info: dict) -> tuple[str, InlineKeyboardMarkup | None]:
         u_name = rest_info.get("user_name", "Пользователь")
         u_link = make_link(u_name, user_id, ping=False)
-        rem_text = format_remaining(rest_info.get("end_time"))
+        rem_text = format_remaining(rest_info.get("end_time"), chat_id=chat_id)
         reason_html = html.escape(str(rest_info.get("reason", "Не указана")))
         text = (
             f"🌴 <b>ТВОЙ РЕСТ ({u_link})</b>\n"
@@ -215,8 +316,10 @@ def create_bot() -> telebot.TeleBot:
             f"⏱ <b>Когда закончится:</b> {html.escape(rem_text)}\n"
             f"📝 <b>Причина:</b> {reason_html}"
         )
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("🚶 Я вернулся", callback_data=f"myrest_back:{user_id}"))
+        kb = None
+        if get_chat_settings(chat_id).get("self_return_enabled", True):
+            kb = InlineKeyboardMarkup()
+            kb.add(InlineKeyboardButton("🚶 Я вернулся", callback_data=f"myrest_back:{user_id}"))
         return text, kb
 
     def _notify_if_mentioned_in_rest(message) -> None:
@@ -256,6 +359,7 @@ def create_bot() -> telebot.TeleBot:
             return
 
         now_ts = time.time()
+        autodel_sec = int(sett.get("mention_autodelete_sec", 60) or 0)
         seen_keys = set()
         for cand_uid, cand_name in candidates:
             in_rest, rest_info, r_key = check_user_rest(chat_rests, user_id=cand_uid, user_name=cand_name)
@@ -270,14 +374,16 @@ def create_bot() -> telebot.TeleBot:
 
             disp_name = rest_info.get("user_name", cand_name or r_key)
             u_link = make_link(disp_name, rest_info.get("user_id") or cand_uid, ping=False)
-            rem_text = format_remaining(rest_info.get("end_time"), now_ts)
+            rem_text = format_remaining(rest_info.get("end_time"), now_ts=now_ts, chat_id=chat_id)
             reason_html = html.escape(str(rest_info.get("reason", "Не указана")))
             try:
-                bot.reply_to(
+                sent = bot.reply_to(
                     message,
                     f"🌴 {u_link} сейчас в ресте ({html.escape(rem_text)}, причина: <i>{reason_html}</i>).",
                     parse_mode="HTML",
                 )
+                if autodel_sec > 0 and sent:
+                    _schedule_delete(chat_id, sent.message_id, autodel_sec)
             except Exception:
                 pass
             break
@@ -291,13 +397,14 @@ def create_bot() -> telebot.TeleBot:
             "━━━━━━━━━━━━━━━━━━━━\n"
             "• <code>+рест @user 3 дня | причина</code> — выдать рест сразу (админы)\n"
             "• <code>+рест @user | причина</code> — открыть кнопки выбора срока (админы)\n"
+            "• <code>рест причина @user новая причина</code> — обновить причину без сброса таймера\n"
             "• <code>-рест @user</code> — досрочно снять рест (админы; можно ответом)\n"
             "• <code>ресты</code> или <code>рест</code> — список активных рестов с остатком времени\n"
             "• <code>мой рест</code> или <code>/myrest</code> — твой рест и кнопка «Я вернулся»\n"
-            "• <code>хочу в рест 3 дня | причина</code> — отправить заявку админам\n"
+            "• <code>хочу в рест</code> (или со сроком/причиной) — заявка админам\n"
             "• <code>кто ты</code> / <code>кто ты @user</code> — проверить, в ресте ли участник\n"
             "• <code>история</code> или <code>/history</code> — история рестов участника\n"
-            "• <code>/rest_settings</code> или <code>настройки рестов</code> — настройки чата (админы)",
+            "• <code>/rest_settings</code> или <code>настройки рестов</code> — все настройки чата (админы)",
             parse_mode="HTML",
         )
 
@@ -317,7 +424,7 @@ def create_bot() -> telebot.TeleBot:
         if not is_admin(message.chat.id, message.from_user.id):
             bot.reply_to(message, "❌ Настройки доступны только администраторам чата.")
             return
-        text, kb = render_settings_markup(message.chat.id, message.from_user.id)
+        text, kb = render_settings_markup(message.chat.id, message.from_user.id, page=1)
         bot.reply_to(message, text, reply_markup=kb, parse_mode="HTML")
 
     def _handle_my_rest(message):
@@ -383,7 +490,7 @@ def create_bot() -> telebot.TeleBot:
         chat_id = call.message.chat.id
         user_id = call.from_user.id
 
-        # 1. Конструктор срока +рест
+        # 1. Конструктор срока для админа (+рест)
         if data.startswith("rd_"):
             _cleanup_pending()
             parts = data.split("_", 2)
@@ -415,7 +522,7 @@ def create_bot() -> telebot.TeleBot:
 
             if action in ("ext1", "ext3"):
                 add_d = 1 if action == "ext1" else 3
-                ok, info, status = extend_rest(
+                ok, info, _status = extend_rest(
                     chat_id,
                     add_days=add_d,
                     user_id=draft["target_id"],
@@ -424,11 +531,10 @@ def create_bot() -> telebot.TeleBot:
                 with _PENDING_LOCK:
                     _PENDING_REST_DRAFTS.pop(token, None)
                 if not ok:
-                    msg_err = "❌ Не удалось продлить рест (возможно, он бессрочный или уже снят)."
-                    bot.answer_callback_query(call.id, msg_err, show_alert=True)
+                    bot.answer_callback_query(call.id, "❌ Не удалось продлить рест.", show_alert=True)
                     return
                 u_link = make_link(draft["target_name"], draft["target_id"], ping=True)
-                rem_str = format_remaining(info.get("end_time"))
+                rem_str = format_remaining(info.get("end_time"), chat_id=chat_id)
                 log_event("РЕСТ ПРОДЛЁН", f"Чат: <code>{chat_id}</code>\nПользователь: {u_link}\n+{days_label(add_d)}")
                 try:
                     bot.edit_message_text(
@@ -513,7 +619,106 @@ def create_bot() -> telebot.TeleBot:
             bot.answer_callback_query(call.id)
             return
 
-        # 2. Заявка на рест от участника (одобрение/отклонение админом)
+        # 2. Конструктор срока для участника (хочу в рест без цифр)
+        if data.startswith("srd_"):
+            _cleanup_pending()
+            parts = data.split("_", 2)
+            if len(parts) != 3:
+                return
+            action, token = parts[1], parts[2]
+            with _PENDING_LOCK:
+                draft = _PENDING_SELF_DRAFTS.get(token)
+            if not draft:
+                bot.answer_callback_query(call.id, "⏳ Выбор срока устарел, напиши «хочу в рест» снова.", show_alert=True)
+                return
+            if user_id != draft["user_id"]:
+                bot.answer_callback_query(call.id, "❌ Выбирать срок может только автор заявки!", show_alert=True)
+                return
+
+            if action == "noop":
+                bot.answer_callback_query(call.id)
+                return
+
+            if action == "cancel":
+                with _PENDING_LOCK:
+                    _PENDING_SELF_DRAFTS.pop(token, None)
+                try:
+                    bot.edit_message_text("❌ Заявка на рест отменена.", chat_id=chat_id, message_id=call.message.message_id)
+                except Exception:
+                    pass
+                bot.answer_callback_query(call.id, "Отменено")
+                return
+
+            if action == "send":
+                dur_str = "на неопределённый срок" if draft["indefinite"] else days_label(draft["days"])
+                req_token = uuid.uuid4().hex[:10]
+                req = {
+                    "chat_id": chat_id,
+                    "user_id": draft["user_id"],
+                    "user_name": draft["user_name"],
+                    "duration": dur_str,
+                    "reason": draft["reason"],
+                    "created_at": time.time(),
+                }
+                with _PENDING_LOCK:
+                    _PENDING_SELF_DRAFTS.pop(token, None)
+                    _PENDING_SELF_REQUESTS[req_token] = req
+                text_card, kb_card = render_admin_approval_card(req, req_token)
+                try:
+                    bot.edit_message_text(
+                        text_card,
+                        chat_id=chat_id,
+                        message_id=call.message.message_id,
+                        reply_markup=kb_card,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+                bot.answer_callback_query(call.id, "📩 Заявка отправлена админам!")
+                return
+
+            sett = get_chat_settings(chat_id)
+            max_days = sett.get("max_days")
+            if action == "inc":
+                draft["indefinite"] = False
+                new_d = draft["days"] + 1
+                if max_days is not None and new_d > int(max_days):
+                    bot.answer_callback_query(call.id, f"⚠️ Лимит чата: не более {max_days} дн.", show_alert=True)
+                    return
+                draft["days"] = new_d
+            elif action == "dec":
+                draft["indefinite"] = False
+                draft["days"] = max(1, draft["days"] - 1)
+            elif action == "set1":
+                draft["indefinite"] = False
+                draft["days"] = 1
+            elif action == "set3":
+                draft["indefinite"] = False
+                draft["days"] = min(3, int(max_days)) if max_days is not None else 3
+            elif action == "set7":
+                draft["indefinite"] = False
+                draft["days"] = min(7, int(max_days)) if max_days is not None else 7
+            elif action == "inf":
+                if not sett.get("allow_indefinite_requests", False):
+                    bot.answer_callback_query(call.id, "❌ Бессрочный рест в заявках отключён админами.", show_alert=True)
+                    return
+                draft["indefinite"] = True
+
+            text, kb = render_self_draft_view(draft, token)
+            try:
+                bot.edit_message_text(
+                    text,
+                    chat_id=chat_id,
+                    message_id=call.message.message_id,
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            bot.answer_callback_query(call.id)
+            return
+
+        # 3. Заявка на рест от участника (одобрение/отклонение админом)
         if data.startswith("rreq_"):
             _cleanup_pending()
             parts = data.split("_", 2)
@@ -569,10 +774,13 @@ def create_bot() -> telebot.TeleBot:
             return
         action_data, owner_id_str = data.rsplit(":", 1)
 
-        # 3. Кнопка "Я вернулся" и подтверждение
+        # 4. Кнопка "Я вернулся" и подтверждение
         if action_data == "myrest_back":
             if str(user_id) != owner_id_str:
                 bot.answer_callback_query(call.id, "❌ Это кнопка другого участника!", show_alert=True)
+                return
+            if not get_chat_settings(chat_id).get("self_return_enabled", True):
+                bot.answer_callback_query(call.id, "❌ Самостоятельное снятие реста отключено админами.", show_alert=True)
                 return
             kb = InlineKeyboardMarkup()
             kb.row(
@@ -619,6 +827,9 @@ def create_bot() -> telebot.TeleBot:
             if str(user_id) != owner_id_str:
                 bot.answer_callback_query(call.id, "❌ Это кнопка другого участника!", show_alert=True)
                 return
+            if not get_chat_settings(chat_id).get("self_return_enabled", True):
+                bot.answer_callback_query(call.id, "❌ Самостоятельное снятие реста отключено админами.", show_alert=True)
+                return
             u = call.from_user
             u_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or u.username or "Пользователь"
             ok, disp_name, resolved_uid = remove_rest(
@@ -645,7 +856,7 @@ def create_bot() -> telebot.TeleBot:
             bot.answer_callback_query(call.id, "✅ Рест снят!")
             return
 
-        # 4. Админ-меню снятия рестов и настройки
+        # 5. Админ-меню снятия рестов
         if action_data == "rest_remove_menu":
             if not is_admin(chat_id, user_id):
                 bot.answer_callback_query(call.id, "❌ Только для администраторов чата!", show_alert=True)
@@ -670,8 +881,9 @@ def create_bot() -> telebot.TeleBot:
             except Exception:
                 pass
             bot.answer_callback_query(call.id)
+            return
 
-        elif action_data.startswith("del_rest_user_"):
+        if action_data.startswith("del_rest_user_"):
             if not is_admin(chat_id, user_id):
                 bot.answer_callback_query(call.id, "❌ Только для администраторов чата!", show_alert=True)
                 return
@@ -699,8 +911,9 @@ def create_bot() -> telebot.TeleBot:
                     pass
             else:
                 bot.answer_callback_query(call.id, "❌ Пользователь уже не в ресте!", show_alert=True)
+            return
 
-        elif action_data == "rest_cancel_menu":
+        if action_data == "rest_cancel_menu":
             chat_rests = rest_logic.db.get("rests", {}).get(str(chat_id), {})
             if not chat_rests:
                 try:
@@ -719,7 +932,7 @@ def create_bot() -> telebot.TeleBot:
             for r_key, info in chat_rests.items():
                 u_name = info.get("user_name", r_key)
                 u_id = info.get("user_id")
-                rem = format_remaining(info.get("end_time"), now_ts)
+                rem = format_remaining(info.get("end_time"), now_ts=now_ts, chat_id=chat_id)
                 resp += (
                     f"• {make_link(u_name, u_id, ping=False)} — "
                     f"{html.escape(rem)} "
@@ -739,24 +952,75 @@ def create_bot() -> telebot.TeleBot:
             except Exception:
                 pass
             bot.answer_callback_query(call.id)
+            return
 
-        elif action_data in ("rest_cycle_max", "rest_cycle_remind", "rest_toggle_mention"):
+        # 6. Панель настроек (/rest_settings — страницы 1 и 2)
+        if action_data.startswith("set_"):
             if not is_admin(chat_id, user_id):
                 bot.answer_callback_query(call.id, "❌ Только для администраторов чата!", show_alert=True)
                 return
             sett = get_chat_settings(chat_id)
-            if action_data == "rest_cycle_max":
+            page = 1
+
+            if action_data == "set_page1":
+                page = 1
+            elif action_data == "set_page2":
+                page = 2
+            elif action_data == "set_max":
                 opts = [None, 7, 14, 30]
                 cur = sett.get("max_days")
                 sett["max_days"] = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else None
-            elif action_data == "rest_cycle_remind":
+                page = 1
+            elif action_data == "set_remind":
                 opts = [0, 15, 30, 60, 120]
                 cur = int(sett.get("remind_minutes", 60) or 0)
                 sett["remind_minutes"] = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else 60
-            else:
+                page = 1
+            elif action_data == "set_tz":
+                opts = [0, 1, 2, 3, 4, 5, 6, 7]
+                cur = int(sett.get("tz_offset_hours", 3) or 0)
+                sett["tz_offset_hours"] = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else 2
+                page = 1
+            elif action_data == "set_digest":
+                # Cycle: Off -> 08:00 -> 09:00 -> 10:00 -> 12:00 -> Off
+                hours = [8, 9, 10, 12]
+                if not sett.get("digest_enabled", False):
+                    sett["digest_enabled"] = True
+                    sett["digest_hour"] = 9
+                else:
+                    cur_h = int(sett.get("digest_hour", 9) or 9)
+                    if cur_h in hours and hours.index(cur_h) + 1 < len(hours):
+                        sett["digest_hour"] = hours[hours.index(cur_h) + 1]
+                    else:
+                        sett["digest_enabled"] = False
+                page = 1
+            elif action_data == "set_req":
+                sett["self_requests_enabled"] = not bool(sett.get("self_requests_enabled", True))
+                page = 2
+            elif action_data == "set_cd":
+                opts = [0, 3, 7, 14, 30]
+                cur = int(sett.get("request_cooldown_days", 0) or 0)
+                sett["request_cooldown_days"] = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else 7
+                page = 2
+            elif action_data == "set_infreq":
+                sett["allow_indefinite_requests"] = not bool(sett.get("allow_indefinite_requests", False))
+                page = 2
+            elif action_data == "set_selfret":
+                sett["self_return_enabled"] = not bool(sett.get("self_return_enabled", True))
+                page = 2
+            elif action_data == "set_mention":
                 sett["mention_notify"] = not bool(sett.get("mention_notify", True))
+                page = 2
+            elif action_data == "set_autodel":
+                opts = [0, 30, 60, 120]
+                cur = int(sett.get("mention_autodelete_sec", 60) or 0)
+                sett["mention_autodelete_sec"] = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else 60
+                page = 2
+            else:
+                return
+
             mark_dirty()
-            text, kb = render_settings_markup(chat_id, user_id)
+            text, kb = render_settings_markup(chat_id, user_id, page=page)
             try:
                 bot.edit_message_text(
                     text,
@@ -767,7 +1031,7 @@ def create_bot() -> telebot.TeleBot:
                 )
             except Exception:
                 pass
-            bot.answer_callback_query(call.id, "✅ Настройки обновлены")
+            bot.answer_callback_query(call.id, "✅ Обновлено")
 
     @bot.message_handler(content_types=["text"])
     def handle_text(message):
@@ -817,7 +1081,6 @@ def create_bot() -> telebot.TeleBot:
                 )
                 return
 
-            # Открываем интерактивный конструктор срока (и продление, если уже в ресте)
             token = uuid.uuid4().hex[:10]
             default_days = 1
             max_days = get_chat_settings(chat_id).get("max_days")
@@ -832,7 +1095,7 @@ def create_bot() -> telebot.TeleBot:
                 "days": default_days,
                 "indefinite": False,
                 "already_in_rest": bool(in_rest and cur_info),
-                "current_remaining": format_remaining(cur_info.get("end_time")) if cur_info else "",
+                "current_remaining": format_remaining(cur_info.get("end_time"), chat_id=chat_id) if cur_info else "",
                 "current_indefinite": bool(cur_info and cur_info.get("end_time") is None),
                 "created_at": time.time(),
             }
@@ -840,6 +1103,29 @@ def create_bot() -> telebot.TeleBot:
                 _PENDING_REST_DRAFTS[token] = draft
             msg_text, kb = render_draft_view(draft, token)
             bot.reply_to(message, msg_text, reply_markup=kb, parse_mode="HTML")
+            return
+
+        if text_lower.startswith("рест причина"):
+            if not is_admin(chat_id, user_id):
+                return
+            target_name, target_id, new_reason = parse_reason_update_command(message)
+            if not target_name or not new_reason:
+                bot.reply_to(
+                    message,
+                    "💡 Пример: <code>рест причина @user учёба</code> (или ответом на сообщение).",
+                    parse_mode="HTML",
+                )
+                return
+            ok, disp_name, resolved_uid = update_rest_reason(chat_id, new_reason, user_id=target_id, user_name=target_name)
+            if ok:
+                u_link = make_link(disp_name, resolved_uid, ping=False)
+                bot.reply_to(
+                    message,
+                    f"✏️ Причина реста для {u_link} обновлена: <i>{html.escape(new_reason)}</i> (таймер сохранён).",
+                    parse_mode="HTML",
+                )
+            else:
+                bot.reply_to(message, "❌ Активный рест для этого участника не найден.")
             return
 
         if text_lower.startswith("-рест"):
@@ -876,7 +1162,7 @@ def create_bot() -> telebot.TeleBot:
             for r_key, info in chat_rests.items():
                 u_name = info.get("user_name", r_key)
                 u_id = info.get("user_id")
-                rem = format_remaining(info.get("end_time"), now_ts)
+                rem = format_remaining(info.get("end_time"), now_ts=now_ts, chat_id=chat_id)
                 resp += (
                     f"• {make_link(u_name, u_id, ping=False)} — "
                     f"{html.escape(rem)} "
@@ -895,35 +1181,62 @@ def create_bot() -> telebot.TeleBot:
             return
 
         if re.match(r"^(?:хочу\s+в\s+рест|прошу\s+рест|запрос\s+реста)\b", text_lower):
-            dur_str, reason = parse_self_rest_request(message)
+            sett = get_chat_settings(chat_id)
+            if not sett.get("self_requests_enabled", True):
+                bot.reply_to(message, "❌ Заявки на рест в этом чате отключены администраторами.")
+                return
+            allowed, rem_sec = check_request_cooldown(chat_id, user_id)
+            if not allowed:
+                bot.reply_to(
+                    message,
+                    f"⏳ Ты недавно уже брал рест. Новую заявку можно подать через <b>{format_duration_short(rem_sec)}</b>.",
+                    parse_mode="HTML",
+                )
+                return
+
+            dur_opt, reason, has_dur = parse_self_rest_request(message)
             u = message.from_user
             u_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or u.username or "Пользователь"
-            token = uuid.uuid4().hex[:10]
-            with _PENDING_LOCK:
-                _PENDING_SELF_REQUESTS[token] = {
+
+            if has_dur and dur_opt:
+                is_inf = any(m in dur_opt.lower() for m in rest_logic.INDEFINITE_MARKERS)
+                if is_inf and not sett.get("allow_indefinite_requests", False):
+                    bot.reply_to(message, "❌ Бессрочный рест нельзя запросить через заявку — укажи конкретный срок.")
+                    return
+                token = uuid.uuid4().hex[:10]
+                req = {
                     "chat_id": chat_id,
                     "user_id": user_id,
                     "user_name": u_name,
-                    "duration": dur_str,
+                    "duration": dur_opt,
                     "reason": reason,
                     "created_at": time.time(),
                 }
-            kb = InlineKeyboardMarkup()
-            kb.row(
-                InlineKeyboardButton("✅ Одобрить", callback_data=f"rreq_ok_{token}"),
-                InlineKeyboardButton("❌ Отклонить", callback_data=f"rreq_deny_{token}"),
-            )
-            u_link = make_link(u_name, user_id, ping=False)
-            bot.reply_to(
-                message,
-                f"📩 <b>ЗАЯВКА НА РЕСТ</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"👤 <b>Участник:</b> {u_link}\n"
-                f"⏱ <b>Срок:</b> {html.escape(dur_str)}\n"
-                f"📝 <b>Причина:</b> {html.escape(reason)}",
-                reply_markup=kb,
-                parse_mode="HTML",
-            )
+                with _PENDING_LOCK:
+                    _PENDING_SELF_REQUESTS[token] = req
+                text_card, kb_card = render_admin_approval_card(req, token)
+                bot.reply_to(message, text_card, reply_markup=kb_card, parse_mode="HTML")
+                return
+
+            # Если срок не указан — даём участнику самому выбрать кнопками
+            token = uuid.uuid4().hex[:10]
+            default_days = 1
+            max_days = sett.get("max_days")
+            if max_days is not None:
+                default_days = min(default_days, int(max_days))
+            draft = {
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "user_name": u_name,
+                "reason": reason,
+                "days": default_days,
+                "indefinite": False,
+                "created_at": time.time(),
+            }
+            with _PENDING_LOCK:
+                _PENDING_SELF_DRAFTS[token] = draft
+            msg_text, kb = render_self_draft_view(draft, token)
+            bot.reply_to(message, msg_text, reply_markup=kb, parse_mode="HTML")
             return
 
         who_match = re.match(r"^(?:кто\s+ты)(?:\s+(.+))?$", text_lower)
@@ -951,7 +1264,7 @@ def create_bot() -> telebot.TeleBot:
             if in_rest and rest_info:
                 display_name = rest_info.get("user_name", target_found_name or "Пользователь")
                 user_link = make_link(display_name, target_found_id or rest_info.get("user_id"), ping=False)
-                rem_text = format_remaining(rest_info.get("end_time"))
+                rem_text = format_remaining(rest_info.get("end_time"), chat_id=chat_id)
                 bot.reply_to(
                     message,
                     f"🌴 <b>Пользователь {user_link} находится в ресте!</b> 😺\n"
@@ -972,7 +1285,7 @@ def create_bot() -> telebot.TeleBot:
         if text_lower in ("настройки рестов", "настройки реста"):
             if not is_admin(chat_id, user_id):
                 return
-            text_msg, kb = render_settings_markup(chat_id, user_id)
+            text_msg, kb = render_settings_markup(chat_id, user_id, page=1)
             bot.reply_to(message, text_msg, reply_markup=kb, parse_mode="HTML")
             return
 

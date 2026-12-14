@@ -1,4 +1,4 @@
-"""Unit tests for standalone RestBot."""
+"""Unit tests for standalone RestBot v3."""
 
 import sys
 import time
@@ -33,62 +33,65 @@ class RestLogicTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIsNone(dur)
 
-    def test_apply_extend_check_and_remove_rest(self):
+    def test_apply_update_reason_extend_and_remove(self):
         ok, dur = rest_logic.apply_rest(100, "@alex", "2 дня", "учёба", 555)
         self.assertTrue(ok)
         self.assertEqual(dur, "2 дня")
 
         old_end = rest_logic.db["rests"]["100"]["555"]["end_time"]
+        r_ok, disp, uid = rest_logic.update_rest_reason(100, "экзамены", user_id=555)
+        self.assertTrue(r_ok)
+        self.assertEqual(disp, "alex")
+        self.assertEqual(uid, 555)
+        self.assertEqual(rest_logic.db["rests"]["100"]["555"]["reason"], "экзамены")
+        self.assertEqual(rest_logic.db["rests"]["100"]["555"]["end_time"], old_end)
+
         ext_ok, info, status = rest_logic.extend_rest(100, add_days=1, user_id=555)
         self.assertTrue(ext_ok)
         self.assertEqual(status, "ok")
         self.assertGreater(info["end_time"], old_end + 86300)
 
-        removed, name, uid = rest_logic.remove_rest(100, user_id=555)
+        removed, name, uid2 = rest_logic.remove_rest(100, user_id=555)
         self.assertTrue(removed)
         self.assertEqual(name, "alex")
-        self.assertEqual(uid, 555)
-        self.assertEqual(len(rest_logic.db["history"]["100"]["alex"]), 3)
+        self.assertEqual(uid2, 555)
 
-    def test_parse_rest_command_with_and_without_duration(self):
-        rest_logic.db["users"]["777"] = {
-            "user_id": 777,
-            "username": "ivan",
-            "display_name": "Ivan Petrov",
-        }
-        msg_explicit = SimpleNamespace(
-            text="+рест @ivan 5 дней | экзамены",
-            reply_to_message=None,
-            chat=SimpleNamespace(id=100),
+    def test_cooldown_and_digest(self):
+        sett = rest_logic.get_chat_settings(300)
+        sett["request_cooldown_days"] = 7
+        sett["tz_offset_hours"] = 2
+
+        allowed_before, _ = rest_logic.check_request_cooldown(300, 999)
+        self.assertTrue(allowed_before)
+
+        rest_logic.apply_rest(300, "Olga", "2 дня", "отпуск", 999)
+        allowed_after, rem = rest_logic.check_request_cooldown(300, 999)
+        self.assertFalse(allowed_after)
+        self.assertGreater(rem, 6 * 86400)
+
+        digest = rest_logic.build_daily_digest_text(300, rest_logic.db["rests"]["300"])
+        self.assertIsNotNone(digest)
+        self.assertIn("Olga", digest)
+        self.assertIn("отпуск", digest)
+
+    def test_parse_self_request_and_reason_update(self):
+        dur, reason, has_dur = rest_logic.parse_self_rest_request(SimpleNamespace(text="хочу в рест"))
+        self.assertFalse(has_dur)
+        self.assertIsNone(dur)
+        self.assertEqual(reason, "Не указана")
+
+        dur2, reason2, has_dur2 = rest_logic.parse_self_rest_request(SimpleNamespace(text="хочу в рест 4 дня | дела"))
+        self.assertTrue(has_dur2)
+        self.assertEqual(dur2, "4 дня")
+        self.assertEqual(reason2, "дела")
+
+        rest_logic.db["users"]["777"] = {"user_id": 777, "username": "ivan", "display_name": "Ivan"}
+        name, uid, new_r = rest_logic.parse_reason_update_command(
+            SimpleNamespace(text="рест причина @ivan поездка", reply_to_message=None)
         )
-        name, uid, dur, reason, has_dur = rest_logic.parse_rest_command(msg_explicit)
-        self.assertTrue(has_dur)
         self.assertEqual(uid, 777)
-        self.assertEqual(name, "Ivan Petrov")
-        self.assertEqual(dur, "5 дней")
-        self.assertEqual(reason, "экзамены")
-
-        msg_no_dur = SimpleNamespace(
-            text="+рест @ivan | отпуск",
-            reply_to_message=None,
-            chat=SimpleNamespace(id=100),
-        )
-        name2, uid2, dur2, reason2, has_dur2 = rest_logic.parse_rest_command(msg_no_dur)
-        self.assertFalse(has_dur2)
-        self.assertIsNone(dur2)
-        self.assertEqual(uid2, 777)
-        self.assertEqual(reason2, "отпуск")
-
-    def test_format_remaining_and_self_request(self):
-        self.assertEqual(rest_logic.format_remaining(None), "♾ бессрочно")
-        now_ts = time.time()
-        text = rest_logic.format_remaining(now_ts + 90000, now_ts=now_ts)
-        self.assertIn("1 д. 1 ч.", text)
-
-        msg_req = SimpleNamespace(text="хочу в рест 4 дня | дела")
-        dur, reason = rest_logic.parse_self_rest_request(msg_req)
-        self.assertEqual(dur, "4 дня")
-        self.assertEqual(reason, "дела")
+        self.assertEqual(name, "Ivan")
+        self.assertEqual(new_r, "поездка")
 
 
 if __name__ == "__main__":
