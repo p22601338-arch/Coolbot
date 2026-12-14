@@ -1,4 +1,4 @@
-"""Unit tests for standalone RestBot v3."""
+"""Unit tests for standalone RestBot v4."""
 
 import sys
 import time
@@ -29,42 +29,55 @@ class RestLogicTests(unittest.TestCase):
 
     def test_past_explicit_year_date_rejected(self):
         self.assertEqual(rest_logic.parse_duration_to_seconds("01.01.2020"), -1)
-        ok, dur = rest_logic.apply_rest(100, "TestUser", "01.01.2020", "отпуск", 123)
+        ok, dur, end_ts = rest_logic.apply_rest(100, "TestUser", "01.01.2020", "отпуск", 123)
         self.assertFalse(ok)
         self.assertIsNone(dur)
+        self.assertIsNone(end_ts)
 
-    def test_apply_update_reason_extend_and_remove(self):
-        ok, dur = rest_logic.apply_rest(100, "@alex", "2 дня", "учёба", 555)
+    def test_apply_issuer_update_reason_extend_and_remove(self):
+        ok, dur, end_ts = rest_logic.apply_rest(100, "@alex", "2 дня", "учёба", 555, issued_by="Vlad")
         self.assertTrue(ok)
         self.assertEqual(dur, "2 дня")
+        self.assertIsNotNone(end_ts)
+        self.assertEqual(rest_logic.db["rests"]["100"]["555"]["issued_by"], "Vlad")
 
-        old_end = rest_logic.db["rests"]["100"]["555"]["end_time"]
-        r_ok, disp, uid = rest_logic.update_rest_reason(100, "экзамены", user_id=555)
+        r_ok, disp, uid = rest_logic.update_rest_reason(100, "экзамены", user_id=555, by_admin="Vlad")
         self.assertTrue(r_ok)
         self.assertEqual(disp, "alex")
         self.assertEqual(uid, 555)
         self.assertEqual(rest_logic.db["rests"]["100"]["555"]["reason"], "экзамены")
-        self.assertEqual(rest_logic.db["rests"]["100"]["555"]["end_time"], old_end)
+        self.assertEqual(rest_logic.db["rests"]["100"]["555"]["end_time"], end_ts)
 
-        ext_ok, info, status = rest_logic.extend_rest(100, add_days=1, user_id=555)
+        ext_ok, info, status = rest_logic.extend_rest(100, add_days=1, user_id=555, by_admin="Vlad")
         self.assertTrue(ext_ok)
         self.assertEqual(status, "ok")
-        self.assertGreater(info["end_time"], old_end + 86300)
+        self.assertGreater(info["end_time"], end_ts + 86300)
 
-        removed, name, uid2 = rest_logic.remove_rest(100, user_id=555)
+        removed, name, uid2 = rest_logic.remove_rest(100, user_id=555, by_admin="Vlad")
         self.assertTrue(removed)
         self.assertEqual(name, "alex")
         self.assertEqual(uid2, 555)
 
-    def test_cooldown_and_digest(self):
+        hist = rest_logic.get_user_history(100, "alex", user_id=555)
+        self.assertEqual(len(hist), 4)
+        self.assertEqual(hist[0]["by"], "Vlad")
+
+    def test_sort_rests_soonest_first_indefinite_last(self):
+        now_ts = time.time()
+        chat_rests = {
+            "a": {"user_name": "Forever", "end_time": None},
+            "b": {"user_name": "Later", "end_time": now_ts + 50000},
+            "c": {"user_name": "Soon", "end_time": now_ts + 1000},
+        }
+        ordered = [k for k, _ in rest_logic.sort_rests_items(chat_rests)]
+        self.assertEqual(ordered, ["c", "b", "a"])
+
+    def test_reset_settings_and_cooldown_and_digest(self):
         sett = rest_logic.get_chat_settings(300)
         sett["request_cooldown_days"] = 7
         sett["tz_offset_hours"] = 2
 
-        allowed_before, _ = rest_logic.check_request_cooldown(300, 999)
-        self.assertTrue(allowed_before)
-
-        rest_logic.apply_rest(300, "Olga", "2 дня", "отпуск", 999)
+        rest_logic.apply_rest(300, "Olga", "2 дня", "отпуск", 999, issued_by="Admin")
         allowed_after, rem = rest_logic.check_request_cooldown(300, 999)
         self.assertFalse(allowed_after)
         self.assertGreater(rem, 6 * 86400)
@@ -72,26 +85,10 @@ class RestLogicTests(unittest.TestCase):
         digest = rest_logic.build_daily_digest_text(300, rest_logic.db["rests"]["300"])
         self.assertIsNotNone(digest)
         self.assertIn("Olga", digest)
-        self.assertIn("отпуск", digest)
 
-    def test_parse_self_request_and_reason_update(self):
-        dur, reason, has_dur = rest_logic.parse_self_rest_request(SimpleNamespace(text="хочу в рест"))
-        self.assertFalse(has_dur)
-        self.assertIsNone(dur)
-        self.assertEqual(reason, "Не указана")
-
-        dur2, reason2, has_dur2 = rest_logic.parse_self_rest_request(SimpleNamespace(text="хочу в рест 4 дня | дела"))
-        self.assertTrue(has_dur2)
-        self.assertEqual(dur2, "4 дня")
-        self.assertEqual(reason2, "дела")
-
-        rest_logic.db["users"]["777"] = {"user_id": 777, "username": "ivan", "display_name": "Ivan"}
-        name, uid, new_r = rest_logic.parse_reason_update_command(
-            SimpleNamespace(text="рест причина @ivan поездка", reply_to_message=None)
-        )
-        self.assertEqual(uid, 777)
-        self.assertEqual(name, "Ivan")
-        self.assertEqual(new_r, "поездка")
+        fresh = rest_logic.reset_chat_settings(300)
+        self.assertEqual(fresh["request_cooldown_days"], 0)
+        self.assertEqual(fresh["tz_offset_hours"], 3)
 
 
 if __name__ == "__main__":

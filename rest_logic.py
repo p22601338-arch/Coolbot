@@ -136,6 +136,15 @@ def clean_tag(user_str: str | None) -> str:
     return str(user_str).strip().lstrip("@") or "Пользователь"
 
 
+def format_user_name(user) -> str:
+    if not user:
+        return "Пользователь"
+    first = getattr(user, "first_name", "") or ""
+    last = getattr(user, "last_name", "") or ""
+    username = getattr(user, "username", None)
+    return f"{first} {last}".strip() or username or f"ID:{getattr(user, 'id', 0)}"
+
+
 def make_link(user_name: str, user_id: int | None = None, ping: bool = True) -> str:
     name = clean_tag(user_name)
     if ping and user_id:
@@ -148,10 +157,8 @@ def track_user(user) -> None:
     if not user or not getattr(user, "id", None):
         return
     uid = int(user.id)
-    first = getattr(user, "first_name", "") or ""
-    last = getattr(user, "last_name", "") or ""
     username = getattr(user, "username", None)
-    display_name = f"{first} {last}".strip() or username or f"ID:{uid}"
+    display_name = format_user_name(user)
 
     with db_core.db_lock:
         users = db.setdefault("users", {})
@@ -228,6 +235,15 @@ def get_chat_settings(chat_id: int | str) -> dict:
         return sett
 
 
+def reset_chat_settings(chat_id: int | str) -> dict:
+    str_chat = str(chat_id)
+    with db_core.db_lock:
+        fresh = dict(DEFAULT_CHAT_SETTINGS)
+        db.setdefault("settings", {})[str_chat] = fresh
+        mark_dirty()
+        return fresh
+
+
 def get_chat_tz(chat_id=None) -> timezone:
     if chat_id is None:
         return config.MSK_TZ
@@ -264,6 +280,24 @@ def check_user_rest(chat_rests: dict, user_id=None, user_name=None):
                 return True, r_info, r_key
 
     return False, None, None
+
+
+def sort_rests_items(chat_rests: dict) -> list[tuple[str, dict]]:
+    """Sort active rests by soonest end_time first; indefinite rests last."""
+    def _sort_key(item):
+        r_key, info = item
+        end_time = info.get("end_time")
+        if end_time is None:
+            return (1, float("inf"), str(info.get("user_name", r_key)).lower())
+        return (0, float(end_time), str(info.get("user_name", r_key)).lower())
+
+    return sorted(chat_rests.items(), key=_sort_key)
+
+
+def format_end_date(end_time: float | None, chat_id=None) -> str:
+    if end_time is None:
+        return "♾ бессрочно"
+    return "до " + datetime.fromtimestamp(end_time, tz=get_chat_tz(chat_id)).strftime("%d.%m %H:%M")
 
 
 def format_remaining(end_time: float | None, now_ts: float | None = None, chat_id=None) -> str:
@@ -341,7 +375,7 @@ def parse_rest_command(message, prefix_pattern: str = r"^\+рест\s*"):
     if getattr(message, "reply_to_message", None) and message.reply_to_message.from_user:
         u = message.reply_to_message.from_user
         track_user(u)
-        target_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or (u.username or "Пользователь")
+        target_name = format_user_name(u)
         duration, reason, has_dur = _split_duration_and_reason(body)
         return target_name, u.id, duration, reason, has_dur
 
@@ -423,8 +457,7 @@ def parse_reason_update_command(message):
     if getattr(message, "reply_to_message", None) and message.reply_to_message.from_user:
         u = message.reply_to_message.from_user
         track_user(u)
-        target_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or (u.username or "Пользователь")
-        return target_name, u.id, body
+        return format_user_name(u), u.id, body
 
     m_tg = re.search(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", body)
     if m_tg:
@@ -536,62 +569,100 @@ def check_request_cooldown(chat_id, user_id, now_ts: float | None = None) -> tup
     return True, 0.0
 
 
-def record_rest_cooldown(chat_id, user_id, now_ts: float | None = None) -> None:
-    if not user_id:
-        return
-    now_ts = time.time() if now_ts is None else now_ts
-    with db_core.db_lock:
-        db.setdefault("cooldowns", {}).setdefault(str(chat_id), {})[str(user_id)] = now_ts
-        mark_dirty()
-
-
-def add_to_history(chat_str: str, user: str, duration_text: str, reason: str, user_id=None, action_type="Выдан рест"):
+def add_to_history(
+    chat_str: str,
+    user: str,
+    duration_text: str,
+    reason: str,
+    user_id=None,
+    action_type="Выдан рест",
+    by_admin: str | None = None,
+):
     with db_core.db_lock:
         history = db.setdefault("history", {})
         chat_hist = history.setdefault(chat_str, {})
         clean_user = clean_tag(user)
         entries = chat_hist.setdefault(clean_user, [])
-        entries.append({
+        entry = {
             "date": now_in_chat(chat_str).strftime("%Y-%m-%d %H:%M"),
             "action": action_type,
             "duration": duration_text,
             "reason": reason,
             "user_id": user_id,
-        })
+        }
+        if by_admin:
+            entry["by"] = clean_tag(by_admin)
+        entries.append(entry)
         mark_dirty()
 
 
-def apply_rest(chat_id, user_name: str, duration_text: str, reason: str = "Не указана", target_user_id=None):
+def get_user_history(chat_id, user_name: str, user_id=None) -> list[dict]:
+    """Retrieve all history entries for a user in this chat (matching by name or user_id)."""
+    str_chat = str(chat_id)
+    clean_u = clean_tag(user_name)
+    with db_core.db_lock:
+        chat_hist = db.get("history", {}).get(str_chat, {})
+        direct = chat_hist.get(clean_u)
+        if direct:
+            return list(direct)
+        if user_id is not None:
+            for _uname, entries in chat_hist.items():
+                if any(e.get("user_id") == user_id for e in entries):
+                    return list(entries)
+    return []
+
+
+def apply_rest(
+    chat_id,
+    user_name: str,
+    duration_text: str,
+    reason: str = "Не указана",
+    target_user_id=None,
+    issued_by: str | None = None,
+):
+    """Apply rest and return (ok, display_duration, end_time)."""
     str_chat = str(chat_id)
     clean_user = clean_tag(user_name)
     seconds = parse_duration_to_seconds(duration_text, chat_id)
     if seconds == -1:
-        return False, None
+        return False, None, None
 
     is_indefinite = any(marker in duration_text.lower() for marker in INDEFINITE_MARKERS)
     end_time = (time.time() + seconds) if seconds is not None else None
     display_duration = "на неопределённый срок" if is_indefinite else duration_text
     rest_key = str(target_user_id) if target_user_id else clean_user
+    issuer_clean = clean_tag(issued_by) if issued_by else None
 
     with db_core.db_lock:
         rests = db.setdefault("rests", {})
         chat_rests = rests.setdefault(str_chat, {})
-        chat_rests[rest_key] = {
+        record = {
             "duration": display_duration,
             "reason": reason,
             "end_time": end_time,
             "user_id": target_user_id,
             "user_name": clean_user,
         }
-        add_to_history(str_chat, clean_user, display_duration, reason, target_user_id, "Выдан рест")
+        if issuer_clean:
+            record["issued_by"] = issuer_clean
+        chat_rests[rest_key] = record
+        add_to_history(
+            str_chat,
+            clean_user,
+            display_duration,
+            reason,
+            target_user_id,
+            "Выдан рест",
+            by_admin=issuer_clean,
+        )
         if target_user_id:
             db.setdefault("cooldowns", {}).setdefault(str_chat, {})[str(target_user_id)] = time.time()
         mark_dirty()
 
-    return True, display_duration
+    return True, display_duration, end_time
 
 
-def update_rest_reason(chat_id, new_reason: str, user_id=None, user_name=None):
+def update_rest_reason(chat_id, new_reason: str, user_id=None, user_name=None, by_admin: str | None = None):
     """Update reason of an active rest without resetting its end_time."""
     str_chat = str(chat_id)
     clean_reason = (new_reason or "").strip() or "Не указана"
@@ -610,12 +681,13 @@ def update_rest_reason(chat_id, new_reason: str, user_id=None, user_name=None):
             clean_reason,
             resolved_uid,
             "Изменена причина",
+            by_admin=by_admin,
         )
         mark_dirty()
     return True, display_name, resolved_uid
 
 
-def extend_rest(chat_id, add_days: int, user_id=None, user_name=None):
+def extend_rest(chat_id, add_days: int, user_id=None, user_name=None, by_admin: str | None = None):
     """Extend an active timed rest by add_days (respecting max_days)."""
     str_chat = str(chat_id)
     with db_core.db_lock:
@@ -647,12 +719,20 @@ def extend_rest(chat_id, add_days: int, user_id=None, user_name=None):
             "Продление реста",
             resolved_uid,
             "Продлён рест",
+            by_admin=by_admin,
         )
         mark_dirty()
     return True, rest_info, "ok"
 
 
-def remove_rest(chat_id, user_id=None, user_name=None, reason="Досрочно администратором", action_type="Снят рест (вручную)"):
+def remove_rest(
+    chat_id,
+    user_id=None,
+    user_name=None,
+    reason="Досрочно администратором",
+    action_type="Снят рест (вручную)",
+    by_admin: str | None = None,
+):
     str_chat = str(chat_id)
     with db_core.db_lock:
         chat_rests = db.get("rests", {}).get(str_chat, {})
@@ -662,7 +742,15 @@ def remove_rest(chat_id, user_id=None, user_name=None, reason="Досрочно 
         display_name = rest_info.get("user_name", user_name or found_key)
         resolved_uid = user_id or rest_info.get("user_id")
         del chat_rests[found_key]
-        add_to_history(str_chat, display_name, "Снят", reason, resolved_uid, action_type)
+        add_to_history(
+            str_chat,
+            display_name,
+            "Снят",
+            reason,
+            resolved_uid,
+            action_type,
+            by_admin=by_admin,
+        )
         mark_dirty()
     return True, display_name, resolved_uid
 
@@ -674,8 +762,9 @@ def build_daily_digest_text(chat_id, rests_dict: dict, now_ts: float | None = No
     chat_tz = get_chat_tz(chat_id)
     today_date = datetime.fromtimestamp(now_ts, tz=chat_tz).date()
 
-    lines = ["☀️ <b>УТРЕННЯЯ СВОДКА РЕСТОВ</b>", "━━━━━━━━━━━━━━━━━━━━"]
-    for r_key, info in rests_dict.items():
+    ordered = sort_rests_items(rests_dict)
+    lines = [f"☀️ <b>УТРЕННЯЯ СВОДКА РЕСТОВ ({len(ordered)})</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    for r_key, info in ordered:
         u_name = info.get("user_name", r_key)
         u_id = info.get("user_id")
         end_time = info.get("end_time")
@@ -744,7 +833,6 @@ def rest_manager_worker(bot, stop_event, log_fn=None):
                             mins = max(1, int(remind_sec / 60))
                             reminder_notifications.append((chat_id, u_name, target_user_id, mins))
 
-                    # Daily morning digest check
                     if sett.get("digest_enabled", False) and rests_dict:
                         chat_now = datetime.fromtimestamp(now_ts, tz=get_chat_tz(chat_id))
                         today_str = chat_now.strftime("%Y-%m-%d")
