@@ -58,6 +58,7 @@ TZ_LABELS = {
 
 DEFAULT_CHAT_SETTINGS = {
     "max_days": None,
+    "min_days": None,
     "remind_minutes": 60,
     "tz_offset_hours": 3,
     "digest_enabled": False,
@@ -66,7 +67,12 @@ DEFAULT_CHAT_SETTINGS = {
     "self_requests_enabled": True,
     "request_cooldown_days": 0,
     "allow_indefinite_requests": False,
+    "require_reason": False,
+    "max_active_rests": None,
     "self_return_enabled": True,
+    "notify_ping": True,
+    "expire_notify": True,
+    "show_issuer": True,
     "mention_notify": True,
     "mention_autodelete_sec": 60,
 }
@@ -146,16 +152,39 @@ def format_user_name(user) -> str:
     return f"{first} {last}".strip() or username or f"ID:{getattr(user, 'id', 0)}"
 
 
+def _utf16_strip_span(text: str, offset: int, length: int) -> str:
+    """Remove a Telegram entity span (measured in UTF-16 code units) from text."""
+    if not text or length <= 0 or offset < 0:
+        return text
+    raw = text.encode("utf-16-le")
+    start_b = min(len(raw), offset * 2)
+    end_b = min(len(raw), (offset + length) * 2)
+    return (raw[:start_b] + raw[end_b:]).decode("utf-16-le", errors="ignore")
+
+
+def get_tracked_user(user_id: int | None) -> dict | None:
+    if not user_id:
+        return None
+    with db_core.db_lock:
+        rec = db.get("users", {}).get(str(int(user_id)))
+        return dict(rec) if isinstance(rec, dict) else None
+
+
 def make_link(user_name: str, user_id: int | None = None, ping: bool = True) -> str:
-    name = clean_tag(user_name)
+    tracked = get_tracked_user(user_id) if user_id else None
+    stored_name = (tracked or {}).get("display_name")
+    stored_username = (tracked or {}).get("username")
+    name = clean_tag(stored_name or user_name)
     if ping and user_id:
         return f'<a href="tg://user?id={int(user_id)}">{html.escape(name)}</a>'
+    if stored_username and stored_username.lower() != name.lower():
+        return f"<b>{html.escape(name)}</b> (<code>@{html.escape(stored_username)}</code>)"
     return f"<b>{html.escape(name)}</b>"
 
 
 def track_user(user) -> None:
-    """Remember user_id, username, and display_name for @username lookups."""
-    if not user or not getattr(user, "id", None):
+    """Remember real Telegram user_id, username, display_name, and aliases; sync active rests."""
+    if not user or not getattr(user, "id", None) or getattr(user, "is_bot", False):
         return
     uid = int(user.id)
     username = getattr(user, "username", None)
@@ -164,19 +193,124 @@ def track_user(user) -> None:
     with db_core.db_lock:
         users = db.setdefault("users", {})
         key = str(uid)
-        existing = users.get(key)
-        if (
-            isinstance(existing, dict)
-            and existing.get("display_name") == display_name
-            and existing.get("username") == username
-        ):
-            return
-        users[key] = {
-            "user_id": uid,
-            "username": username,
-            "display_name": display_name,
-        }
-        mark_dirty()
+        existing = users.get(key) if isinstance(users.get(key), dict) else {}
+        aliases = list(existing.get("aliases") or [])
+
+        changed = False
+        old_name = existing.get("display_name")
+        old_user = existing.get("username")
+        if old_name and old_name != display_name and old_name not in aliases:
+            aliases.append(old_name)
+            changed = True
+        if old_user and old_user != username and old_user not in aliases:
+            aliases.append(old_user)
+            changed = True
+        aliases = aliases[-6:]
+
+        if old_name != display_name or old_user != username or not existing:
+            users[key] = {
+                "user_id": uid,
+                "username": username,
+                "display_name": display_name,
+                "aliases": aliases,
+            }
+            changed = True
+
+        # Sync active rest records: refresh name by user_id or bind unresolved @username rest
+        uname_low = username.lower() if isinstance(username, str) and username else None
+        for _chat_id, chat_rests in db.get("rests", {}).items():
+            if not isinstance(chat_rests, dict):
+                continue
+            if key in chat_rests and isinstance(chat_rests[key], dict):
+                if chat_rests[key].get("user_name") != display_name:
+                    chat_rests[key]["user_name"] = display_name
+                    changed = True
+            elif uname_low:
+                for r_key in list(chat_rests.keys()):
+                    rec = chat_rests.get(r_key)
+                    if not isinstance(rec, dict) or rec.get("user_id"):
+                        continue
+                    rec_clean = clean_tag(rec.get("user_name", r_key)).lower()
+                    if rec_clean == uname_low or clean_tag(r_key).lower() == uname_low:
+                        rec["user_id"] = uid
+                        rec["user_name"] = display_name
+                        chat_rests[key] = rec
+                        if r_key != key:
+                            del chat_rests[r_key]
+                        changed = True
+                        break
+
+        if changed:
+            mark_dirty()
+
+
+def extract_entity_target(message) -> tuple[int | None, str | None, str]:
+    """Extract first text_mention or tg:// text_link from message.entities -> (uid, real_name, text_without_span)."""
+    text = getattr(message, "text", None) or ""
+    entities = getattr(message, "entities", None) or []
+    for ent in entities:
+        etype = getattr(ent, "type", "")
+        offset = int(getattr(ent, "offset", 0) or 0)
+        length = int(getattr(ent, "length", 0) or 0)
+        if etype == "text_mention":
+            u = getattr(ent, "user", None)
+            if u and getattr(u, "id", None):
+                track_user(u)
+                stripped = _utf16_strip_span(text, offset, length)
+                return int(u.id), format_user_name(u), stripped
+        elif etype == "text_link":
+            url = getattr(ent, "url", "") or ""
+            m_tg = re.search(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", url)
+            if m_tg:
+                uid = int(m_tg.group(1))
+                _, resolved_name = resolve_user_from_string(str(uid))
+                stripped = _utf16_strip_span(text, offset, length)
+                return uid, (resolved_name or f"ID:{uid}"), stripped
+    return None, None, text
+
+
+def extract_mentioned_users(message) -> list[tuple[int | None, str]]:
+    """Collect all mentioned users (reply, text_mention, text_link, @username, tg:// link)."""
+    candidates: list[tuple[int | None, str]] = []
+    sender_id = getattr(getattr(message, "from_user", None), "id", None)
+
+    reply = getattr(message, "reply_to_message", None)
+    if reply and getattr(reply, "from_user", None) and not getattr(reply.from_user, "is_bot", False):
+        ru = reply.from_user
+        track_user(ru)
+        if ru.id != sender_id:
+            candidates.append((ru.id, format_user_name(ru)))
+
+    for ent in getattr(message, "entities", None) or []:
+        etype = getattr(ent, "type", "")
+        if etype == "text_mention":
+            u = getattr(ent, "user", None)
+            if u and getattr(u, "id", None) and not getattr(u, "is_bot", False):
+                track_user(u)
+                if u.id != sender_id:
+                    candidates.append((int(u.id), format_user_name(u)))
+        elif etype == "text_link":
+            url = getattr(ent, "url", "") or ""
+            m_tg = re.search(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", url)
+            if m_tg:
+                uid = int(m_tg.group(1))
+                if uid != sender_id:
+                    _, uname = resolve_user_from_string(str(uid))
+                    candidates.append((uid, uname))
+
+    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    for tag in re.findall(r"@([a-zA-Z0-9_]{3,32})", text):
+        uid, uname = resolve_user_from_string(tag)
+        if uid != sender_id:
+            candidates.append((uid, uname or tag))
+
+    for m_id in re.findall(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", text):
+        uid = int(m_id)
+        if uid != sender_id:
+            _, uname = resolve_user_from_string(str(uid))
+            candidates.append((uid, uname))
+
+    return candidates
 
 
 def resolve_user_from_string(query: str) -> tuple[int | None, str]:
@@ -187,6 +321,7 @@ def resolve_user_from_string(query: str) -> tuple[int | None, str]:
     with db_core.db_lock:
         user_items = list(db.get("users", {}).items())
 
+    # 1. Exact current @username
     for _key, value in user_items:
         if not isinstance(value, dict):
             continue
@@ -194,6 +329,7 @@ def resolve_user_from_string(query: str) -> tuple[int | None, str]:
         if isinstance(username, str) and username.lower() == clean_q and value.get("user_id"):
             return int(value["user_id"]), value.get("display_name") or query.replace("@", "").strip()
 
+    # 2. Exact numeric user_id
     for _key, value in user_items:
         if not isinstance(value, dict):
             continue
@@ -201,6 +337,7 @@ def resolve_user_from_string(query: str) -> tuple[int | None, str]:
         if uid and str(uid) == clean_q:
             return int(uid), value.get("display_name") or f"ID:{uid}"
 
+    # 3. Exact display_name
     display_matches = []
     for _key, value in user_items:
         if not isinstance(value, dict):
@@ -208,10 +345,39 @@ def resolve_user_from_string(query: str) -> tuple[int | None, str]:
         display_name = str(value.get("display_name", "") or "").lower()
         if display_name == clean_q or clean_tag(display_name).lower() == clean_q:
             display_matches.append((value.get("user_id"), value.get("display_name")))
-
     if len(display_matches) == 1:
         uid, dname = display_matches[0]
         return (int(uid) if uid else None), (dname or query.replace("@", "").strip())
+
+    # 4. Exact previous alias (old username or old display_name)
+    alias_matches = []
+    for _key, value in user_items:
+        if not isinstance(value, dict):
+            continue
+        aliases = [str(a).lower().lstrip("@") for a in (value.get("aliases") or []) if a]
+        if clean_q in aliases:
+            alias_matches.append((value.get("user_id"), value.get("display_name")))
+    if len(alias_matches) == 1:
+        uid, dname = alias_matches[0]
+        return (int(uid) if uid else None), (dname or query.replace("@", "").strip())
+
+    # 5. Unique first-name / prefix match (min 2 chars)
+    if len(clean_q) >= 2:
+        prefix_matches = []
+        for _key, value in user_items:
+            if not isinstance(value, dict):
+                continue
+            dname_raw = str(value.get("display_name", "") or "")
+            dname_low = dname_raw.lower()
+            first_word = dname_low.split()[0] if dname_low.split() else ""
+            if first_word == clean_q or dname_low.startswith(clean_q):
+                prefix_matches.append((value.get("user_id"), dname_raw))
+        if len(prefix_matches) == 1:
+            uid, dname = prefix_matches[0]
+            return (int(uid) if uid else None), (dname or query.replace("@", "").strip())
+
+    if clean_q.isdigit() and len(clean_q) >= 5:
+        return int(clean_q), f"ID:{clean_q}"
 
     return None, query.replace("@", "").strip()
 
@@ -260,12 +426,16 @@ def tz_label(offset_hours: int) -> str:
     return TZ_LABELS.get(int(offset_hours), f"UTC{int(offset_hours):+d}")
 
 
-def check_user_rest(chat_rests: dict, user_id=None, user_name=None):
+def check_user_rest(chat_rests: dict, user_id=None, user_name=None, username=None):
     if not chat_rests:
         return False, None, None
 
     u_id_str = str(user_id) if user_id else None
-    u_name_clean = user_name.strip().lower() if user_name else None
+    name_candidates = []
+    if user_name:
+        name_candidates.append(user_name.strip().lower())
+    if username:
+        name_candidates.append(username.strip().lstrip("@").lower())
 
     for r_key, r_info in list(chat_rests.items()):
         rec_uid = str(r_info.get("user_id", "")) if r_info.get("user_id") else None
@@ -274,10 +444,10 @@ def check_user_rest(chat_rests: dict, user_id=None, user_name=None):
         if u_id_str and (rec_uid == u_id_str or r_key == u_id_str):
             return True, r_info, r_key
 
-        if u_name_clean:
-            if rec_name == u_name_clean or r_key.lower() == u_name_clean:
+        for cand in name_candidates:
+            if rec_name == cand or r_key.lower() == cand:
                 return True, r_info, r_key
-            if clean_tag(rec_name).lower() == clean_tag(u_name_clean).lower():
+            if clean_tag(rec_name).lower() == clean_tag(cand).lower():
                 return True, r_info, r_key
 
     return False, None, None
@@ -380,6 +550,12 @@ def parse_rest_command(message, prefix_pattern: str = r"^\+рест\s*"):
         duration, reason, has_dur = _split_duration_and_reason(body)
         return target_name, u.id, duration, reason, has_dur
 
+    ent_uid, ent_name, stripped_text = extract_entity_target(message)
+    if ent_uid is not None:
+        clean_body = re.sub(prefix_pattern, "", stripped_text.strip(), flags=re.IGNORECASE).strip()
+        duration, reason, has_dur = _split_duration_and_reason(clean_body)
+        return ent_name or f"ID:{ent_uid}", ent_uid, duration, reason, has_dur
+
     m_tg = re.search(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", body)
     if m_tg:
         target_id = int(m_tg.group(1))
@@ -460,6 +636,11 @@ def parse_reason_update_command(message):
         track_user(u)
         return format_user_name(u), u.id, body
 
+    ent_uid, ent_name, stripped_text = extract_entity_target(message)
+    if ent_uid is not None:
+        new_reason = re.sub(r"^рест\s+причина\s*", "", stripped_text.strip(), flags=re.IGNORECASE).strip().lstrip("|").strip()
+        return ent_name or f"ID:{ent_uid}", ent_uid, new_reason
+
     m_tg = re.search(r"tg://(?:openmessage\?user_id=|user\?id=)(\d+)", body)
     if m_tg:
         target_id = int(m_tg.group(1))
@@ -507,11 +688,17 @@ def parse_duration_to_seconds(duration_str: str, chat_id=None):
             sec = 0
 
         if chat_id is not None:
-            max_days = get_chat_settings(chat_id).get("max_days")
+            sett = get_chat_settings(chat_id)
+            min_days = sett.get("min_days")
+            if min_days is not None:
+                min_sec = int(min_days) * 86400
+                if sec < min_sec:
+                    sec = min_sec
+            max_days = sett.get("max_days")
             if max_days is not None:
                 max_sec = int(max_days) * 86400
                 if sec > max_sec:
-                    return max_sec
+                    sec = max_sec
         return sec
 
     chat_tz = get_chat_tz(chat_id)
@@ -827,13 +1014,13 @@ def rest_manager_worker(bot, stop_event, log_fn=None):
                                 "Снят рест (авто)",
                             )
                             mark_dirty()
-                            expired_notifications.append((chat_id, u_name, target_user_id))
+                            expired_notifications.append((chat_id, u_name, target_user_id, bool(sett.get("expire_notify", True)), bool(sett.get("notify_ping", True))))
                             continue
 
                         if remind_sec > 0 and 0 < remaining <= remind_sec and remind_id not in notified_reminders:
                             notified_reminders.add(remind_id)
                             mins = max(1, int(remind_sec / 60))
-                            reminder_notifications.append((chat_id, u_name, target_user_id, mins))
+                            reminder_notifications.append((chat_id, u_name, target_user_id, mins, bool(sett.get("notify_ping", True))))
 
                     if sett.get("digest_enabled", False) and rests_dict:
                         chat_now = datetime.fromtimestamp(now_ts, tz=get_chat_tz(chat_id))
@@ -848,21 +1035,22 @@ def rest_manager_worker(bot, stop_event, log_fn=None):
         except Exception as exc:
             print(f"[REST WORKER ERROR] {exc}")
 
-        for chat_id, u_name, target_user_id in expired_notifications:
-            u_link = make_link(u_name, target_user_id, ping=True)
+        for chat_id, u_name, target_user_id, should_notify, should_ping in expired_notifications:
+            u_link = make_link(u_name, target_user_id, ping=should_ping)
             if log_fn:
                 log_fn("РЕСТ СНЯТ (АВТО)", f"Чат: <code>{chat_id}</code>\nПользователь: {u_link}")
-            try:
-                bot.send_message(
-                    chat_id,
-                    stylize(f"⏰ <b>Время реста для {u_link} истекло!</b>\n<blockquote>Рест автоматически снят. 😺</blockquote>"),
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
+            if should_notify:
+                try:
+                    bot.send_message(
+                        chat_id,
+                        stylize(f"⏰ <b>Время реста для {u_link} истекло!</b>\n<blockquote>Рест автоматически снят. 😺</blockquote>"),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
 
-        for chat_id, u_name, target_user_id, mins in reminder_notifications:
-            u_link = make_link(u_name, target_user_id, ping=True)
+        for chat_id, u_name, target_user_id, mins, should_ping in reminder_notifications:
+            u_link = make_link(u_name, target_user_id, ping=should_ping)
             try:
                 bot.send_message(
                     chat_id,

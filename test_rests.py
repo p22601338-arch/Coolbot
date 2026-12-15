@@ -1,4 +1,4 @@
-"""Unit tests for standalone RestBot v5 (including Premium Emoji styling)."""
+"""Unit tests for standalone RestBot v6 (Smart User Recognition & Premium UI)."""
 
 import sys
 import time
@@ -27,10 +27,77 @@ class RestLogicTests(unittest.TestCase):
         styled = ui_style.stylize(sample)
         self.assertIn('<tg-emoji emoji-id="5449372007432985754">🌴</tg-emoji>', styled)
         self.assertIn('<tg-emoji emoji-id="5382194935057372936">⏱</tg-emoji>', styled)
-        # Must not inject <tg-emoji> inside <pre> blocks
         self.assertIn("<pre>🌴 inside pre</pre>", styled)
-        # Idempotent if called twice
         self.assertEqual(ui_style.stylize(styled), styled)
+
+    def test_text_mention_uses_real_profile_name_not_contact_name(self):
+        real_user = SimpleNamespace(id=777, first_name="Александр", last_name="К.", username=None, is_bot=False)
+        # Admin typed "+рест Кент Саня 3 дня | учёба" where "Кент Саня" is local contact name
+        text = "+рест Кент Саня 3 дня | учёба"
+        ent = SimpleNamespace(type="text_mention", offset=6, length=9, user=real_user)
+        msg = SimpleNamespace(text=text, entities=[ent], reply_to_message=None)
+
+        t_name, t_id, dur, reason, has_dur = rest_logic.parse_rest_command(msg)
+        self.assertEqual(t_id, 777)
+        self.assertEqual(t_name, "Александр К.")
+        self.assertEqual(dur, "3 дня")
+        self.assertEqual(reason, "учёба")
+        self.assertTrue(has_dur)
+
+        # Without duration
+        msg2 = SimpleNamespace(
+            text="+рест Кент Саня",
+            entities=[SimpleNamespace(type="text_mention", offset=6, length=9, user=real_user)],
+            reply_to_message=None,
+        )
+        t_name2, t_id2, dur2, reason2, has_dur2 = rest_logic.parse_rest_command(msg2)
+        self.assertEqual((t_name2, t_id2, dur2, reason2, has_dur2), ("Александр К.", 777, None, "Не указана", False))
+
+        # Reason update via text_mention
+        msg3 = SimpleNamespace(
+            text="рест причина Кент Саня уехал на дачу",
+            entities=[SimpleNamespace(type="text_mention", offset=13, length=9, user=real_user)],
+            reply_to_message=None,
+        )
+        r_name, r_id, new_reason = rest_logic.parse_reason_update_command(msg3)
+        self.assertEqual((r_name, r_id, new_reason), ("Александр К.", 777, "уехал на дачу"))
+
+        # Mention watcher sees text_mention too
+        msg4 = SimpleNamespace(
+            text="Кент Саня, ты тут?",
+            entities=[SimpleNamespace(type="text_mention", offset=0, length=9, user=real_user)],
+            from_user=SimpleNamespace(id=111),
+            reply_to_message=None,
+        )
+        mentions = rest_logic.extract_mentioned_users(msg4)
+        self.assertIn((777, "Александр К."), mentions)
+
+        # Prefix search finds unique user by real name
+        uid_pref, name_pref = rest_logic.resolve_user_from_string("алекс")
+        self.assertEqual((uid_pref, name_pref), (777, "Александр К."))
+
+    def test_track_user_binds_unresolved_rest_syncs_name_and_keeps_aliases(self):
+        # Rest given by @vasya before user ever wrote in chat
+        rest_logic.apply_rest(100, "@vasya", "2 дня", "отпуск", target_user_id=None, issued_by="Vlad")
+        self.assertIn("vasya", rest_logic.db["rests"]["100"])
+
+        # User speaks -> auto-binds to real user_id and real profile name
+        u1 = SimpleNamespace(id=888, first_name="Василий", last_name="", username="vasya", is_bot=False)
+        rest_logic.track_user(u1)
+        self.assertNotIn("vasya", rest_logic.db["rests"]["100"])
+        self.assertIn("888", rest_logic.db["rests"]["100"])
+        self.assertEqual(rest_logic.db["rests"]["100"]["888"]["user_name"], "Василий")
+        self.assertEqual(
+            rest_logic.make_link("Василий", 888, ping=False),
+            "<b>Василий</b> (<code>@vasya</code>)",
+        )
+
+        # User renames themselves & changes @username -> active rest updates, old username still resolves!
+        u2 = SimpleNamespace(id=888, first_name="Васян", last_name="", username="vasyan_new", is_bot=False)
+        rest_logic.track_user(u2)
+        self.assertEqual(rest_logic.db["rests"]["100"]["888"]["user_name"], "Васян")
+        self.assertEqual(rest_logic.resolve_user_from_string("vasya"), (888, "Васян"))
+        self.assertEqual(rest_logic.resolve_user_from_string("Василий"), (888, "Васян"))
 
     def test_parse_duration_relative_and_indefinite(self):
         self.assertEqual(rest_logic.parse_duration_to_seconds("3 дня"), 3 * 86400)
@@ -102,6 +169,15 @@ class RestLogicTests(unittest.TestCase):
         fresh = rest_logic.reset_chat_settings(300)
         self.assertEqual(fresh["request_cooldown_days"], 0)
         self.assertEqual(fresh["tz_offset_hours"], 3)
+        self.assertIsNone(fresh["min_days"])
+        self.assertIsNone(fresh["max_active_rests"])
+        self.assertFalse(fresh["require_reason"])
+        self.assertTrue(fresh["notify_ping"])
+        self.assertTrue(fresh["expire_notify"])
+        self.assertTrue(fresh["show_issuer"])
+
+        fresh["min_days"] = 3
+        self.assertEqual(rest_logic.parse_duration_to_seconds("1 день", chat_id=300), 3 * 86400)
 
 
 if __name__ == "__main__":
